@@ -78,6 +78,9 @@ def init_database():
             CREATE TABLE IF NOT EXISTS job_runs (
                 path TEXT PRIMARY KEY, finished_at INTEGER NOT NULL, status INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS director_owner (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1), chat_id INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS preferences (
                 user_id INTEGER PRIMARY KEY, language TEXT NOT NULL
             );
@@ -119,7 +122,7 @@ def telegram(method, *, token_env="BOT_TOKEN", photo=None, clip=None, **params):
 def authorized(header, env):
     supplied = request.headers.get(header, "")
     expected = os.environ.get(env)
-    if not expected or not supplied or not hmac.compare_digest(supplied, expected):
+    if not expected or not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
         abort(401)
 
 
@@ -165,6 +168,14 @@ def user_language(user):
     with database() as db:
         row = db.execute("SELECT language FROM preferences WHERE user_id = ?", (user,)).fetchone()
     return row["language"] if row else "tr"
+
+
+def owner_chat():
+    if configured := os.environ.get("OWNER_CHAT_ID"):
+        return int(configured)
+    with database() as db:
+        paired = db.execute("SELECT chat_id FROM director_owner WHERE slot = 1").fetchone()
+    return paired["chat_id"] if paired else None
 
 
 def checkout_price():
@@ -292,7 +303,7 @@ def handle_message(message):
     if chat.get("type") != "private":
         return
     user = chat["id"]
-    if str(user) == os.environ.get("OWNER_CHAT_ID") and handle_video_upload(message, user):
+    if user == owner_chat() and handle_video_upload(message, user):
         return
     if payment := message.get("successful_payment"):
         if expires := grant_access(user, payment):
@@ -322,9 +333,19 @@ def handle_message(message):
             show_vip_matches(user, int(match_id))
     elif command == "/matches":
         show_vip_matches(user)
+    elif command.startswith("/paysupport "):
+        if owner := owner_chat():
+            text = command.removeprefix("/paysupport ").strip()[:2000]
+            if text:
+                item = str(message.get("message_id", now()))
+                send_once("support", owner, f"{user}_{item}", f"VIP support · {user}\n{text}")
+                telegram("sendMessage", chat_id=user, text={
+                    "tr": "Mesajınız iletildi.", "en": "Your message was forwarded.",
+                    "ru": "Сообщение передано.",
+                }[user_language(user)])
     elif command in ("/paysupport", "/terms"):
         text = TEXT[user_language(user)]["support"].format(
-            contact=os.environ.get("PAYMENT_SUPPORT", "@donatello_footy_bot")
+            contact=os.environ.get("PAYMENT_SUPPORT") or "/paysupport <message>"
         )
         telegram("sendMessage", chat_id=user, text=text)
     elif command.startswith("/start"):
@@ -363,6 +384,25 @@ def webhook():
         pre_checkout(update["pre_checkout_query"])
     elif "message" in update:
         handle_message(update["message"])
+    return jsonify(ok=True)
+
+
+@app.post("/director-telegram")
+def director_webhook():
+    authorized("X-Telegram-Bot-Api-Secret-Token", "DIRECTOR_WEBHOOK_SECRET")
+    message = request.get_json().get("message", {})
+    chat = message.get("chat", {})
+    if chat.get("type") != "private":
+        return jsonify(ok=True)
+    command = message.get("text", "").strip()
+    expected = os.environ.get("DIRECTOR_PAIR_CODE")
+    if expected and hmac.compare_digest(command.encode(), ("/start pair_" + expected).encode()):
+        with database() as db:
+            if not os.environ.get("OWNER_CHAT_ID"):
+                db.execute("INSERT OR IGNORE INTO director_owner VALUES (1, ?)", (chat["id"],))
+        if owner_chat() == chat["id"]:
+            telegram("sendMessage", token_env="DIRECTOR_BOT_TOKEN", chat_id=chat["id"],
+                     text="Готово. Борис будет присылать отчёты в этот чат.")
     return jsonify(ok=True)
 
 
@@ -449,7 +489,7 @@ def render_video(match, assets, owner, day):
 @app.post("/jobs/video")
 def marketing_video():
     authorized("X-Job-Token", "JOB_TOKEN")
-    owner = os.environ.get("OWNER_CHAT_ID")
+    owner = owner_chat()
     with database() as db:
         assets = {row["kind"]: row["file_id"] for row in db.execute("SELECT * FROM video_assets")}
     if not owner or set(assets) != {"intro", "outro"}:
@@ -464,7 +504,7 @@ def marketing_video():
     day = local_time().date().isoformat()
     with database() as db:
         reserved = db.execute("INSERT OR IGNORE INTO deliveries VALUES ('video', ?, ?, ?, 'sending')",
-                              (owner, day, now())).rowcount
+                              (str(owner), day, now())).rowcount
     if not reserved:
         video_lock.release()
         return jsonify(status="already_attempted")
@@ -553,7 +593,7 @@ def send_once(kind, target, item, text, *, photo=None, poll_options=None, **para
     try:
         if kind == "vip":
             status = "sent" if send_vip_message(target, text, **params) else "skipped"
-        elif kind in ("report", "control", "director_match"):
+        elif kind in ("report", "control", "director_match", "support"):
             telegram("sendMessage", token_env="DIRECTOR_BOT_TOKEN", chat_id=target, text=text, **params)
             status = "sent"
         elif photo:
@@ -619,8 +659,8 @@ def collect_matches():
                     for row in db.execute("SELECT match_id, language, preview FROM match_material")}
     sent = 0
     for item in items:
-        if owner := os.environ.get("OWNER_CHAT_ID"):
-            send_once("director_match", int(owner), item["match_id"], item["analysis"],
+        if owner := owner_chat():
+            send_once("director_match", owner, item["match_id"], item["analysis"],
                       link_preview_options={"is_disabled": True})
         for member in members:
             if member["expires_at"] > now():
@@ -930,15 +970,15 @@ def report():
              "free_announcement": "Анонсы", "vip": "VIP",
              "report": "Отчёт", "control": "Контролёр",
              "director_match": "Разборы для Бориса", "renewal": "Предложения продлить VIP",
-             "video": "Ролики"}
+             "video": "Ролики", "support": "Поддержка оплат"}
     statuses = {"sent": "доставлено", "failed": "сбой", "sending": "доставка не подтверждена",
                 "skipped": "доступ закончился"}
     for row in counts:
         report_lines.append(f"{names[row['kind']]} · {statuses[row['status']]}: {row['n']}")
     local_day = local_time().date().isoformat()
     director_sent = False
-    if owner := os.environ.get("OWNER_CHAT_ID"):
-        director_sent = send_once("report", int(owner), local_day, "\n".join(report_lines))
+    if owner := owner_chat():
+        director_sent = send_once("report", owner, local_day, "\n".join(report_lines))
     digest_data = {"day": local_day, "total": sum(vip.values()),
                    **{state: vip.get(state, 0) for state in ("won", "lost", "pending", "void")}}
     vip_sent = sum(send_once("vip", row["user_id"], f"digest_{local_day}",
@@ -964,8 +1004,8 @@ def control():
     if missing:
         issues.append(f"Проблемы с доставкой за последний час: {missing}.")
     if issues:
-        if owner := os.environ.get("OWNER_CHAT_ID"):
-            send_once("control", int(owner), str(now() // 3600),
+        if owner := owner_chat():
+            send_once("control", owner, str(now() // 3600),
                       "Контролёр\n" + "\n".join(issues))
     return jsonify(issues=issues)
 
@@ -984,6 +1024,23 @@ def configure_telegram():
     telegram("setWebhook", url=webhook_url, secret_token=setting("TELEGRAM_WEBHOOK_SECRET"),
              allowed_updates=["message", "pre_checkout_query"])
     return jsonify(configured=True, username=username)
+
+
+@app.post("/jobs/setup-director")
+def configure_director():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    options = {"token_env": "DIRECTOR_BOT_TOKEN"}
+    identity = telegram("getMe", **options)
+    expected = setting("DIRECTOR_BOT_USERNAME").lstrip("@")
+    if identity.get("username", "").casefold() != expected.casefold():
+        return jsonify(error="DIRECTOR_BOT_TOKEN belongs to a different bot"), 409
+    url = f"https://{setting('RAILWAY_PUBLIC_DOMAIN')}/director-telegram"
+    current = telegram("getWebhookInfo", **options).get("url")
+    if current and current != url:
+        return jsonify(error="Director bot already has a different webhook"), 409
+    telegram("setWebhook", url=url, secret_token=setting("DIRECTOR_WEBHOOK_SECRET"),
+             allowed_updates=["message"], **options)
+    return jsonify(configured=True, username=expected)
 
 
 @app.post("/jobs/preflight")
@@ -1012,7 +1069,7 @@ def preflight():
         refresh = db.execute("SELECT finished_at, status FROM job_runs WHERE path = '/jobs/refresh'").fetchone()
     return jsonify(
         telegram_webhook=webhook_ready, free_group_ready=group_ready,
-        director_bot=director, director_chat_set=bool(os.environ.get("OWNER_CHAT_ID")),
+        director_bot=director, director_chat_set=owner_chat() is not None,
         footy_key_set=bool(os.environ.get("FOOTYSTATS_API_KEY")),
         gemini_key_set=bool(os.environ.get("GEMINI_API_KEY")),
         checkout_enabled=os.environ.get("STARS_CHECKOUT_ENABLED") == "1",
