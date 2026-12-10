@@ -1214,6 +1214,34 @@ def verify_pipeline():
     return jsonify(response)
 
 
+@app.post("/jobs/director-next")
+def director_next():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    owner = owner_chat()
+    if owner is None:
+        return jsonify(status="director_chat_missing"), 409
+    try:
+        matches = source_matches()
+    except RuntimeError:
+        return jsonify(status="waiting_for_footy_snapshot"), 503
+    match = next((item for item in matches if int(item["kickoff_unix"]) > now() and item.get("best_options")), None)
+    if match is None:
+        return jsonify(status="no_upcoming_match_with_picks")
+    match_id = int(match["match_id"])
+    with database() as db:
+        delivery = db.execute("SELECT status FROM deliveries WHERE kind = 'director_match' AND target = ? AND item = ?",
+                              (str(owner), str(match_id))).fetchone()
+    title = f"{match['home_name']} — {match['away_name']}"
+    if delivery and delivery["status"] == "sent":
+        return jsonify(status="already_sent", match=title)
+    context = grounded_context(match)
+    review = prepare_analysis(match, "ru", context)
+    sent = send_once("director_match", owner, match_id, f"Ближайший матч FootyStats\n\n{review}",
+                     link_preview_options={"is_disabled": True})
+    return jsonify(status="sent" if sent else "delivery_failed", match=title,
+                   sources=len(context[1])), 200 if sent else 502
+
+
 @app.get("/health")
 def health():
     with database() as db:
