@@ -137,6 +137,10 @@ def authorized(header, env):
         abort(401)
 
 
+def free_publication_enabled():
+    return os.environ.get("FREE_PUBLICATION_ENABLED", "1") == "1"
+
+
 @app.before_request
 def pause_scheduled_delivery():
     if request.path in {"/jobs/matches", "/jobs/coupons", "/jobs/free", "/jobs/poll",
@@ -144,6 +148,8 @@ def pause_scheduled_delivery():
         authorized("X-Job-Token", "JOB_TOKEN")
         if os.environ.get("AUTOMATION_ENABLED") != "1":
             return jsonify(status="waiting_for_activation")
+        if request.path in {"/jobs/free", "/jobs/poll"} and not free_publication_enabled():
+            return jsonify(status="waiting_for_free_group_format")
 
 
 @app.after_request
@@ -958,6 +964,8 @@ def send_score_update(prediction, raw):
         return f"{title}\n{phrases['score']}: {score}"
 
     if prediction["audience"] == "free":
+        if not free_publication_enabled():
+            return 0
         group = setting("FREE_CHAT_ID")
         target = group if group.startswith("@") else int(group)
         return send_once("free_score", target, item, score_text("tr"))
@@ -1182,6 +1190,7 @@ def preflight():
         footy_key_set=bool(os.environ.get("FOOTYSTATS_API_KEY")),
         gemini_key_set=bool(os.environ.get("GEMINI_API_KEY")),
         checkout_enabled=os.environ.get("STARS_CHECKOUT_ENABLED") == "1",
+        free_publication_enabled=free_publication_enabled(),
         automation_enabled=os.environ.get("AUTOMATION_ENABLED") == "1",
         last_scheduled_refresh=dict(refresh) if refresh else None,
     )
