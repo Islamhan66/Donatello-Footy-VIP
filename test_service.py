@@ -89,6 +89,27 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(self.job("report").json["sent"])
         self.assertEqual(self.telegram.call_args.kwargs["token_env"], "DIRECTOR_BOT_TOKEN")
 
+    def test_free_poster_private_pick_and_final_score(self):
+        base = 1796904000
+        self.match["kickoff_unix"] = base + 1200
+        with service.database() as db:
+            db.execute("INSERT INTO members VALUES (?, ?)", (10, base + 86400))
+        with patch.object(service, "now", return_value=base), patch.object(
+            service, "source_matches", return_value=[self.match]
+        ), patch.object(service, "grounded_context", return_value=({}, [])):
+            self.assertTrue(self.job("free").json["published"])
+            self.assertEqual(self.telegram.call_args.args, ("sendPhoto",))
+            self.assertTrue(self.telegram.call_args.kwargs["photo"].startswith(b"\xff\xd8"))
+            self.assertEqual(self.job("matches").json["vip_messages"], 1)
+        result = {"status": "complete", "home_name": "Home", "away_name": "Away",
+                  "homeGoalCount": 2, "awayGoalCount": 1}
+        with patch.object(service, "now", return_value=base + 6000), patch.object(
+            scouting, "result_data", return_value={7: result}
+        ):
+            self.assertEqual(self.job("results").json, {"resolved": 2, "score_messages": 2})
+            self.assertEqual(self.job("results").json, {"resolved": 0, "score_messages": 0})
+            self.assertEqual(self.job("report").json, {"sent": True, "vip_summaries": 1})
+
     def test_settlement_handles_missing_stats_and_abandonment(self):
         data = {"status": "complete", "homeGoalCount": 2, "awayGoalCount": 1}
         self.assertEqual(scouting.settle_pick("over_25", data), "won")

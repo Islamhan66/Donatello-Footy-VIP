@@ -7,6 +7,7 @@ from functools import lru_cache
 
 from combo_builder import build_target_coupons, market_label, pick_match_options, select_top12_options
 from data_fetcher import FootyStatsFetcher, IST_TZ
+from game_scenarios import tactical_game
 from matchup_analyzer import MatchupAnalyzer
 
 REFRESH_SECONDS = 45 * 60
@@ -49,6 +50,7 @@ def match_data(match):
         "referee_avg_yellows": match.referee_avg_yellows,
         "referee_games": match.referee_games,
         "compact_brief": match.to_compact_ai_brief(),
+        "tactical_scenarios": tactical_game(match.lam_home, match.lam_away),
         "best_options": [pick_data(pick) for pick in pick_match_options(match, max_options=2)],
         "math_projections": {
             "avg_yellow_total": match.avg_yellow_total if match.has_cards else None,
