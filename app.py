@@ -19,6 +19,7 @@ from flask import Flask, abort, jsonify, request
 import scouting
 import video
 import crypto_pay
+import telegram_cards
 from calibration import audit_corners
 from languages import LANGUAGES, TEXT
 from poster import match_poster
@@ -60,6 +61,9 @@ def init_database():
                 invoice_id INTEGER PRIMARY KEY, payload TEXT UNIQUE NOT NULL,
                 user_id INTEGER NOT NULL, amount TEXT NOT NULL, created_at INTEGER NOT NULL,
                 paid_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS crypto_invoice_links (
+                invoice_id INTEGER PRIMARY KEY, url TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS matches (
                 match_id INTEGER PRIMARY KEY, kickoff INTEGER NOT NULL,
@@ -193,6 +197,59 @@ def user_language(user):
     return row["language"] if row else "tr"
 
 
+def save_language(user, language):
+    with database() as db:
+        db.execute("""INSERT INTO preferences VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET language = excluded.language""", (user, language))
+
+
+def vip_card(user, message_id=None, language=None):
+    text, buttons = telegram_cards.checkout_card(
+        language or user_language(user), int(os.environ.get("VIP_STARS_PRICE", "350")),
+        crypto_pay.price_usd().removesuffix(".00"),
+        show_stars=os.environ.get("STARS_CHECKOUT_ENABLED") == "1",
+        show_crypto=bool(os.environ.get("CRYPTO_PAY_API_TOKEN")),
+    )
+    args = {"chat_id": user, "text": text, "parse_mode": "HTML", "reply_markup": buttons}
+    if message_id is None:
+        return telegram("sendMessage", **args)
+    return telegram("editMessageText", message_id=message_id, **args)
+
+
+def handle_vip_callback(query):
+    message = query.get("message", {})
+    chat = message.get("chat", {})
+    user = query.get("from", {}).get("id")
+    action = query.get("data", "")
+    if chat.get("type") != "private" or chat.get("id") != user or not action.startswith("vip:"):
+        telegram("answerCallbackQuery", callback_query_id=query["id"])
+        return
+    telegram("answerCallbackQuery", callback_query_id=query["id"])
+    if action.startswith("vip:lang:") and action.rsplit(":", 1)[-1] in LANGUAGES:
+        language = action.rsplit(":", 1)[-1]
+        changed = language != user_language(user)
+        save_language(user, language)
+        if changed or telegram_cards.LABELS[language]["title"] not in message.get("text", ""):
+            try:
+                vip_card(user, message["message_id"], language)
+            except RuntimeError:
+                vip_card(user, language=language)
+    elif action == "vip:stars":
+        send_invoice(user)
+    elif action == "vip:crypto":
+        labels = telegram_cards.LABELS[user_language(user)]
+        try:
+            checkout = create_crypto_checkout(user, reuse=True)
+        except (KeyError, RuntimeError, ValueError, ArithmeticError):
+            telegram("sendMessage", chat_id=user, text=labels["crypto_error"])
+            return
+        telegram("sendMessage", chat_id=user,
+                 text=f"💎 <b>{labels['crypto_invoice']}</b>\n${checkout['amount']} · USD",
+                 parse_mode="HTML", reply_markup={"inline_keyboard": [[{
+                     "text": labels["open_crypto"], "url": checkout["checkout_url"],
+                 }]]})
+
+
 def owner_chat():
     if configured := os.environ.get("OWNER_CHAT_ID"):
         return int(configured)
@@ -296,6 +353,8 @@ def send_vip_message(user, text, **params):
     with database() as db:
         if not active_member(db, user):
             return False
+    if text.startswith(("<i>", "<b>")):
+        params.setdefault("parse_mode", "HTML")
     message = telegram("sendMessage", chat_id=user, text=text, protect_content=True,
                        link_preview_options={"is_disabled": True}, **params)
     with database() as db:
@@ -354,19 +413,12 @@ def handle_message(message):
         return
     if command in {f"{prefix}{lang}" for prefix in ("/lang ", "/start lang_") for lang in LANGUAGES}:
         language = command[-2:]
-        with database() as db:
-            db.execute("""INSERT INTO preferences VALUES (?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET language = excluded.language""", (user, language))
-        replies = {"tr": "Dil Türkçe olarak seçildi.", "en": "Language set to English.",
-                   "ru": "Выбран русский язык."}
-        telegram("sendMessage", chat_id=user, text=replies[language])
+        save_language(user, language)
+        vip_card(user, language=language)
     elif command == "/lang":
-        options = [bot_button(label, f"lang_{lang}")["inline_keyboard"][0]
-                   for lang, label in (("tr", "Türkçe"), ("en", "English"), ("ru", "Русский"))]
-        telegram("sendMessage", chat_id=user, text="Dil / Language / Язык",
-                 reply_markup={"inline_keyboard": options})
+        vip_card(user)
     elif command in ("/start vip", "/vip"):
-        send_invoice(user)
+        vip_card(user)
     elif command.startswith("/start match_"):
         match_id = command.removeprefix("/start match_")
         if match_id.isascii() and match_id.isdigit() and len(match_id) <= 18:
@@ -389,12 +441,7 @@ def handle_message(message):
         )
         telegram("sendMessage", chat_id=user, text=text)
     elif command.startswith("/start"):
-        replies = {
-            "tr": "VIP futbol analizleri. /vip — erişim, /matches — maçlar, /lang — dil, /terms — koşullar.",
-            "en": "VIP football analysis. /vip — access, /matches — matches, /lang — language, /terms — terms.",
-            "ru": "VIP-разборы футбольных матчей. /vip — доступ, /matches — матчи, /lang — язык, /terms — условия.",
-        }
-        telegram("sendMessage", chat_id=user, text=replies[user_language(user)])
+        vip_card(user)
 
 
 def handle_video_upload(message, user):
@@ -422,6 +469,8 @@ def webhook():
     update = request.get_json()
     if "pre_checkout_query" in update:
         pre_checkout(update["pre_checkout_query"])
+    elif "callback_query" in update:
+        handle_vip_callback(update["callback_query"])
     elif "message" in update:
         handle_message(update["message"])
     return jsonify(ok=True)
@@ -456,6 +505,28 @@ def credit_crypto_invoice(invoice):
     return True
 
 
+def create_crypto_checkout(user, *, reuse=False):
+    amount = crypto_pay.price_usd()
+    if reuse:
+        with database() as db:
+            pending = db.execute("""
+                SELECT invoice_id, url AS checkout_url FROM crypto_invoices JOIN crypto_invoice_links USING(invoice_id)
+                WHERE user_id = ? AND paid_at IS NULL AND amount = ? AND created_at > ?
+                ORDER BY created_at DESC LIMIT 1
+            """, (user, amount, now() - 3000)).fetchone()
+        if pending:
+            return {**dict(pending), "currency": "USD", "amount": amount}
+    payload = f"vip24_{uuid.uuid4().hex}"
+    invoice = crypto_pay.create_invoice(payload, amount)
+    url = crypto_pay.invoice_url(invoice)
+    invoice_id = int(invoice["invoice_id"])
+    with database() as db:
+        db.execute("INSERT INTO crypto_invoices VALUES (?, ?, ?, ?, ?, NULL)",
+                   (invoice_id, payload, user, amount, now()))
+        db.execute("INSERT INTO crypto_invoice_links VALUES (?, ?)", (invoice_id, url))
+    return {"invoice_id": invoice_id, "checkout_url": url, "currency": "USD", "amount": amount}
+
+
 @app.post("/jobs/crypto-invoice")
 def issue_crypto_invoice():
     authorized("X-Job-Token", "JOB_TOKEN")
@@ -463,18 +534,10 @@ def issue_crypto_invoice():
     user = data.get("user_id") if isinstance(data, dict) else None
     if type(user) is not int or not 0 < user < 2 ** 52:
         return jsonify(error="valid Telegram user_id required"), 400
-    payload = f"vip24_{uuid.uuid4().hex}"
     try:
-        amount = crypto_pay.price_usd()
-        invoice = crypto_pay.create_invoice(payload, amount)
-        url = crypto_pay.invoice_url(invoice)
-        invoice_id = int(invoice["invoice_id"])
+        return jsonify(create_crypto_checkout(user))
     except (KeyError, RuntimeError, ValueError, ArithmeticError):
         return jsonify(error="Crypto Pay invoice creation failed"), 502
-    with database() as db:
-        db.execute("INSERT INTO crypto_invoices VALUES (?, ?, ?, ?, ?, NULL)",
-                   (invoice_id, payload, user, amount, now()))
-    return jsonify(invoice_id=invoice_id, checkout_url=url, currency="USD", amount=amount)
 
 
 @app.post("/crypto/webhook")
@@ -547,6 +610,37 @@ def pick_summary(match, language="tr"):
         entries.append(f"{prefix}: {label} · {probability:.1%}" if len(entries) == 1
                        else f"{label} · {probability:.1%}")
     return "\n".join(entries)
+
+
+def editorial_match_card(match, language, intros):
+    return telegram_cards.match_card(match, local_time(int(match["kickoff_unix"])),
+                                    language, intro=intros.get(language))
+
+
+def editorial_intros(match):
+    if not os.environ.get("GEMINI_API_KEY"):
+        return {}
+    identity = {key: match.get(key) for key in ("home_name", "away_name", "league_name", "country")}
+    try:
+        candidate = gemini_candidate(
+            telegram_cards.INTRO_PROMPT + " Fixture: " + json.dumps(identity, ensure_ascii=False),
+            {"maxOutputTokens": 420, "thinkingConfig": {"thinkingLevel": "low"},
+             "responseMimeType": "application/json"},
+        )
+        notes = json.loads(candidate_text(candidate))
+        clean = {}
+        for language in LANGUAGES:
+            candidate = notes.get(language)
+            if not isinstance(candidate, str):
+                continue
+            line = " ".join(candidate.split())
+            if (0 < len(line) <= 105 and not any(char.isdigit() for char in line)
+                    and "://" not in line and "<" not in line and ">" not in line):
+                clean[language] = line
+        return clean
+    except (requests.RequestException, KeyError, AttributeError, IndexError, TypeError, ValueError):
+        app.logger.info("Editorial wording unavailable for match %s", match.get("match_id"))
+        return {}
 
 
 def record_predictions(db, audience, match):
@@ -627,10 +721,10 @@ def marketing_video():
     return jsonify(status="rendering")
 
 
-def prepare_analysis(match, language, context):
+def prepare_analysis(match, language, context, intros=None):
     phrases = TEXT[language]
     p = match.get("math_projections", {})
-    lines = [pick_summary(match, language), "", phrases["model"]]
+    lines = [editorial_match_card(match, language, intros or {}), "", f"<b>{phrases['model']}</b>"]
     corner_stats = (p.get("exp_corners_home"), p.get("exp_corners_away"))
     for label, value in (
         ("referee", match.get("referee_name")),
@@ -642,12 +736,14 @@ def prepare_analysis(match, language, context):
     ):
         if value is not None and value != "":
             shown = f"{value:.2f}" if isinstance(value, float) else str(value)
-            lines.append(f"{phrases[label]}: {shown}")
+            lines.append(f"{phrases[label]}: {telegram_cards.e(shown)}")
     notes, urls = context
-    lines += ["", phrases["context"], notes.get(language) or phrases["missing"]]
+    lines += ["", f"<b>{phrases['context']}</b>", telegram_cards.e(notes.get(language) or phrases["missing"])]
     if urls:
-        lines += ["", phrases["sources"], *urls]
-    return "\n".join(lines)[:3900]
+        sources = [f'<a href="{telegram_cards.e(url)}">{index}</a>'
+                   for index, url in enumerate(urls, 1) if url.startswith("https://")]
+        lines += ["", f"{phrases['sources']}: " + " · ".join(sources)]
+    return "\n".join(lines)
 
 
 def gemini_candidate(prompt, generation, *, search=False):
@@ -780,7 +876,8 @@ def collect_matches():
     def save_material(item):
         match, match_id, kickoff = item
         context = grounded_context(match)
-        materials = {lang: (pick_summary(match, lang), prepare_analysis(match, lang, context))
+        intros = editorial_intros(match)
+        materials = {lang: (editorial_match_card(match, lang, intros), prepare_analysis(match, lang, context, intros))
                      for lang in LANGUAGES}
         with database() as db:
             inserted = db.execute("INSERT OR IGNORE INTO matches VALUES (?, ?, ?, ?)",
@@ -804,7 +901,9 @@ def collect_matches():
     sent = 0
     for item in items:
         if owner := owner_chat():
-            send_once("director_match", owner, item["match_id"], item["analysis"],
+            preview = previews.get((item["match_id"], "ru"), item["preview"])
+            markup = {"parse_mode": "HTML"} if preview.startswith(("<i>", "<b>")) else {}
+            send_once("director_match", owner, item["match_id"], preview, **markup,
                       link_preview_options={"is_disabled": True})
         for member in members:
             if member["expires_at"] > now():
@@ -933,38 +1032,15 @@ def publish_free():
             record_predictions(db, "free", match)
     sent = 0
     for match in selected:
-        photo = match_poster(match["home_name"], match["away_name"], match["league_name"],
-                             local_time(int(match["kickoff_unix"])).strftime("%d.%m · %H:%M"),
-                             float(match["best_options"][0]["prob"]))
-        caption = marketing_headline(match) + "\n\n" + pick_summary(match)
+        photo = None
+        if os.environ.get("FREE_MATCH_IMAGE_ENABLED") == "1":
+            photo = match_poster(match["home_name"], match["away_name"], match["league_name"],
+                                 local_time(int(match["kickoff_unix"])).strftime("%d.%m · %H:%M"),
+                                 float(match["best_options"][0]["prob"]))
+        caption = editorial_match_card(match, "tr", editorial_intros(match))
         sent += send_once("free", target, match["match_id"], caption, photo=photo,
-                          reply_markup=subscribe_button("tr"))
+                          parse_mode="HTML", reply_markup=subscribe_button("tr"))
     return jsonify(published=bool(sent), matches=sent)
-
-
-def marketing_headline(match):
-    if not os.environ.get("GEMINI_API_KEY"):
-        return "Maç öncesi radar"
-    prompt = ("Türkçe, doğal ve en fazla 9 kelimelik futbol paylaşımı başlığı yaz. "
-              "Sadece başlık. Skor, yüzde, garanti, oran ve oyuncu iddiası yazma. "
-              f"Maç: {match['home_name']} - {match['away_name']}.")
-    try:
-        model = setting("GEMINI_MODEL")
-        response = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            headers={"x-goog-api-key": setting("GEMINI_API_KEY")},
-            json={"contents": [{"parts": [{"text": prompt}]}],
-                  "generationConfig": {"maxOutputTokens": 110}},
-            timeout=10,
-        )
-        response.raise_for_status()
-        parts = response.json()["candidates"][0]["content"]["parts"]
-        headline = next(part["text"].strip() for part in parts if part.get("text") and not part.get("thought"))
-        if headline and len(headline) <= 100 and "\n" not in headline and not any(c.isdigit() for c in headline):
-            return headline
-    except (requests.RequestException, StopIteration, KeyError, IndexError, ValueError):
-        app.logger.warning("Marketing headline generation unavailable")
-    return "Maç öncesi radar"
 
 
 @app.post("/jobs/poll")
@@ -1232,7 +1308,7 @@ def configure_telegram():
     if current_url and current_url != webhook_url:
         return jsonify(error="Telegram bot already has a different webhook"), 409
     telegram("setWebhook", url=webhook_url, secret_token=setting("TELEGRAM_WEBHOOK_SECRET"),
-             allowed_updates=["message", "pre_checkout_query"])
+             allowed_updates=["message", "pre_checkout_query", "callback_query"])
     return jsonify(configured=True, username=username)
 
 
@@ -1336,12 +1412,32 @@ def director_next():
     title = f"{match['home_name']} — {match['away_name']}"
     if delivery and delivery["status"] == "sent":
         return jsonify(status="already_sent", match=title)
-    context = grounded_context(match)
-    review = prepare_analysis(match, "ru", context)
-    sent = send_once("director_match", owner, match_id, f"Ближайший матч FootyStats\n\n{review}",
-                     link_preview_options={"is_disabled": True})
-    return jsonify(status="sent" if sent else "delivery_failed", match=title,
-                   sources=len(context[1])), 200 if sent else 502
+    review = editorial_match_card(match, "ru", editorial_intros(match))
+    sent = send_once("director_match", owner, match_id, review,
+                     parse_mode="HTML", link_preview_options={"is_disabled": True})
+    return jsonify(status="sent" if sent else "delivery_failed", match=title), 200 if sent else 502
+
+
+@app.post("/jobs/style-preview")
+def style_preview():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    owner = owner_chat()
+    if owner is None:
+        return jsonify(status="director_chat_missing"), 409
+    try:
+        matches = source_matches()
+    except RuntimeError:
+        return jsonify(status="waiting_for_footy_snapshot"), 503
+    match = next((item for item in matches if int(item["kickoff_unix"]) > now() and item.get("best_options")), None)
+    if match is None:
+        return jsonify(status="no_upcoming_match_with_picks")
+    intros = editorial_intros(match)
+    preview = editorial_match_card(match, "ru", intros)
+    delivery = telegram("sendMessage", token_env="DIRECTOR_BOT_TOKEN", chat_id=owner,
+                        text=preview, parse_mode="HTML", link_preview_options={"is_disabled": True})
+    checkout = vip_card(owner)
+    return jsonify(status="sent", director_message_id=delivery["message_id"],
+                   vip_card_message_id=checkout["message_id"], gemini_languages=sorted(intros))
 
 
 @app.get("/health")

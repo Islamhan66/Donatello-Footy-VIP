@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import requests
 
 BASE_URL = "https://pay.crypt.bot/api"
-CHECKOUT_HOSTS = {"t.me", "pay.crypt.bot", "app.crypt.bot"}
+CHECKOUT_HOSTS = {"pay.crypt.bot", "app.crypt.bot", "app.cr.bot"}
 
 
 def request_crypto(method, **params):
@@ -41,7 +41,7 @@ def create_invoice(payload, amount):
 
 
 def invoice_url(invoice):
-    for field in ("web_app_invoice_url", "bot_invoice_url", "pay_url"):
+    for field in ("web_app_invoice_url", "pay_url"):
         url = invoice.get(field)
         if not isinstance(url, str):
             continue

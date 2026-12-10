@@ -59,6 +59,7 @@ def match_data(match):
         "home_name": match.home_name,
         "away_name": match.away_name,
         "league_name": match.league_name,
+        "country": match.country,
         "referee_name": match.referee_name,
         "referee_avg_yellows": match.referee_avg_yellows,
         "referee_games": match.referee_games,

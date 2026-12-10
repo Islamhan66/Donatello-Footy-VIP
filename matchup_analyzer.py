@@ -49,6 +49,7 @@ class MatchAnalysis:
     home_name: str
     away_name: str
     referee_name: Optional[str]
+    country: str = ""
     referee_avg_yellows: Optional[float] = None
     referee_games: int = 0
 
@@ -373,6 +374,7 @@ class MatchupAnalyzer:
             match_id=match_id,
             season_id=season_id,
             league_name=str(league_meta.get("name") or comp_profile.name),
+            country=str(league_meta.get("country") or ""),
             league_class=str(league_meta.get("class_code") or comp_profile.class_code),
             is_euro_cup=is_euro,
             is_low_cup=is_low_cup,

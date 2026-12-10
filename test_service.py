@@ -20,7 +20,8 @@ from matchup_analyzer import MatchupAnalyzer
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         with service.database() as db:
-            for table in ("invoices", "crypto_invoices", "members", "matches", "deliveries", "vip_messages",
+            for table in ("invoices", "crypto_invoices", "crypto_invoice_links", "members",
+                          "matches", "deliveries", "vip_messages",
                           "preferences", "predictions", "match_material"):
                 db.execute(f"DELETE FROM {table}")
         self.environment = patch.dict(os.environ, {
@@ -54,12 +55,28 @@ class ServiceTest(unittest.TestCase):
     def command(self, **content):
         return self.telegram_update(message={"chat": {"type": "private", "id": 10}, **content})
 
+    def callback(self, action, last_text="AI Futbol VIP (24 Saat)"):
+        return self.telegram_update(callback_query={
+            "id": "menu_button", "data": action, "from": {"id": 10},
+            "message": {"message_id": 4, "chat": {"type": "private", "id": 10}, "text": last_text},
+        })
+
     def job(self, name):
         return self.client.post(f"/jobs/{name}", headers={"X-Job-Token": "test-job"})
 
     def test_payment_renewal_and_cleanup(self):
         self.assertEqual(self.client.post("/jobs/expire").status_code, 401)
         self.command(text="/start vip")
+        self.assertEqual(self.telegram.call_args.args, ("sendMessage",))
+        self.assertEqual(self.telegram.call_args.kwargs["parse_mode"], "HTML")
+        menu = self.telegram.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        self.assertEqual([button["callback_data"] for button in menu[-1]],
+                         ["vip:lang:tr", "vip:lang:ru", "vip:lang:en"])
+        self.callback("vip:lang:ru")
+        self.assertEqual(self.telegram.call_args.args, ("editMessageText",))
+        self.assertEqual(self.telegram.call_args.kwargs["message_id"], 4)
+        self.assertIn("Футбол VIP", self.telegram.call_args.kwargs["text"])
+        self.callback("vip:stars")
         invoice = self.telegram.call_args.kwargs
         self.assertEqual(invoice["prices"][0]["amount"], 350)
         data = {"invoice_payload": invoice["payload"], "currency": "XTR", "total_amount": 350}
@@ -76,7 +93,7 @@ class ServiceTest(unittest.TestCase):
             expiry = db.execute("SELECT expires_at FROM members").fetchone()[0]
         self.assertAlmostEqual(expiry, service.now() + 86400, delta=2)
         with patch.object(service, "source_matches", return_value=[self.match]), patch.object(
-            service, "grounded_context", return_value=({"tr": "Context"}, [])
+            service, "grounded_context", return_value=({"tr": "Context", "ru": "Context"}, [])
         ):
             self.assertEqual(self.job("matches").json, {"prepared": 1, "vip_messages": 1})
             self.assertEqual(self.job("matches").json, {"prepared": 0, "vip_messages": 0})
@@ -102,7 +119,7 @@ class ServiceTest(unittest.TestCase):
     def test_crypto_signed_payment_checks_amount_and_is_idempotent(self):
         with patch.dict(os.environ, {"CRYPTO_PAY_API_TOKEN": "test-crypto-key"}):
             with patch.object(service.crypto_pay, "create_invoice", return_value={
-                "invoice_id": 101, "bot_invoice_url": "https://t.me/CryptoBot?start=example",
+                "invoice_id": 101, "web_app_invoice_url": "https://app.cr.bot/checkout/example",
             }):
                 response = self.client.post("/jobs/crypto-invoice", headers={"X-Job-Token": "test-job"},
                                             json={"user_id": 10})
@@ -131,7 +148,7 @@ class ServiceTest(unittest.TestCase):
                 until = db.execute("SELECT expires_at FROM members WHERE user_id = 10").fetchone()[0]
             self.assertAlmostEqual(until, service.now() + service.DAY, delta=2)
 
-    def test_free_poster_private_pick_and_final_score(self):
+    def test_free_formatted_pick_private_pick_and_final_score(self):
         base = 1796904000
         self.match["kickoff_unix"] = base + 1200
         with service.database() as db:
@@ -140,8 +157,9 @@ class ServiceTest(unittest.TestCase):
             service, "source_matches", return_value=[self.match]
         ), patch.object(service, "grounded_context", return_value=({}, [])):
             self.assertTrue(self.job("free").json["published"])
-            self.assertEqual(self.telegram.call_args.args, ("sendPhoto",))
-            self.assertTrue(self.telegram.call_args.kwargs["photo"].startswith(b"\xff\xd8"))
+            self.assertEqual(self.telegram.call_args.args, ("sendMessage",))
+            self.assertEqual(self.telegram.call_args.kwargs["parse_mode"], "HTML")
+            self.assertIn("📊 <b>Tahmin:</b>", self.telegram.call_args.kwargs["text"])
             self.assertEqual(self.job("matches").json["vip_messages"], 1)
         result = {"status": "complete", "home_name": "Home", "away_name": "Away",
                   "homeGoalCount": 2, "awayGoalCount": 1}
@@ -151,6 +169,18 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(self.job("results").json, {"resolved": 2, "score_messages": 2})
             self.assertEqual(self.job("results").json, {"resolved": 0, "score_messages": 0})
             self.assertEqual(self.job("report").json, {"sent": True, "vip_summaries": 1})
+
+    def test_sources_and_match_data_are_safe_telegram_html(self):
+        match = {**self.match, "league_name": "Iran Persian Pro League", "home_name": "A & B", "country": "Iran"}
+        match["best_options"][0]["odd"] = 1.66
+        review = service.prepare_analysis(match, "en", (
+            {"en": "Evidence <confirmed>."}, ["https://example.com/reference?q=a&b=2"],
+        ))
+        self.assertIn("🇮🇷 <b>Iran — Persian Pro League</b>", review)
+        self.assertIn("<b>Odds:</b> 1.66", review)
+        self.assertIn("A &amp; B", review)
+        self.assertIn('Sources: <a href="https://example.com/reference?q=a&amp;b=2">1</a>', review)
+        self.assertNotIn("Evidence <confirmed>", review)
 
     def test_settlement_handles_missing_stats_and_abandonment(self):
         data = {"status": "complete", "homeGoalCount": 2, "awayGoalCount": 1}
