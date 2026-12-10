@@ -133,7 +133,7 @@ def extract_real_odds(match: Dict[str, Any]) -> Dict[str, float]:
         "yellow_under_35": match.get("odds_cards_under_35") or match.get("odds_yellow_under_35"),
         "yellow_under_45": match.get("odds_cards_under_45") or match.get("odds_yellow_under_45"),
         "yellow_under_55": match.get("odds_cards_under_55") or match.get("odds_yellow_under_55"),
-    }       
+    }
     odds: Dict[str, float] = {}
     for k, v in raw_map.items():
         ov = safe_odd(v)
