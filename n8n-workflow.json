@@ -1,0 +1,212 @@
+{
+  "name": "Footy VIP",
+  "nodes": [
+    {
+      "id": "3dcb3e47-bd02-4cda-bb3a-aba6d45cc6e0",
+      "name": "Расписание — Разбор и VIP",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "0f0ed42d-6cfd-43d9-894a-a8c0bf5f7ed9",
+      "name": "Разбор и VIP",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/matches",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "4af0e291-5430-4b5d-b4b8-3205ae8a9ab5",
+      "name": "Расписание — Бесплатная группа",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "eadc5dfc-f6e1-4084-b7ba-8e928fe60332",
+      "name": "Бесплатная группа",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/free",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "75fc422d-3ef3-4788-a564-1371d36ee156",
+      "name": "Расписание — Контролёр",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        440
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "2,17,32,47 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "1be30fd1-9156-4556-a8cb-e9f8ab7bf129",
+      "name": "Контролёр",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/check",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "52d77cfc-8ed4-49d0-9ed3-ba037a4ca171",
+      "name": "Расписание — Ежедневная сводка",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        660
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 21 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "6663abf2-07f8-4ba8-98ef-10a8ff572f60",
+      "name": "Ежедневная сводка",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        660
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/report",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Расписание — Разбор и VIP": {
+      "main": [
+        [
+          {
+            "node": "Разбор и VIP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Бесплатная группа": {
+      "main": [
+        [
+          {
+            "node": "Бесплатная группа",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Контролёр": {
+      "main": [
+        [
+          {
+            "node": "Контролёр",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Ежедневная сводка": {
+      "main": [
+        [
+          {
+            "node": "Ежедневная сводка",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  }
+}
