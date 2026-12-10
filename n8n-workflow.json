@@ -312,6 +312,84 @@
           "timeout": 90000
         }
       }
+    },
+    {
+      "id": "856e6500-0c6b-452e-a575-e03baf3cb90e",
+      "name": "Расписание — Ролик для проверки Борисом",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1760
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 12 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "0f123772-2701-4deb-b2d0-58a1d9cdeced",
+      "name": "Ролик для проверки Борисом",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1760
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/video",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "e54f3c12-2feb-465d-8ab9-20e9f45209c5",
+      "name": "Расписание — Опрос бесплатной группы",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1980
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 13 * * 2,4,6"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "20978867-2cbc-495d-80b8-47c07d816865",
+      "name": "Опрос бесплатной группы",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1980
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/poll",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
     }
   ],
   "connections": {
@@ -397,6 +475,28 @@
         [
           {
             "node": "VIP-комбо",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Ролик для проверки Борисом": {
+      "main": [
+        [
+          {
+            "node": "Ролик для проверки Борисом",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Опрос бесплатной группы": {
+      "main": [
+        [
+          {
+            "node": "Опрос бесплатной группы",
             "type": "main",
             "index": 0
           }

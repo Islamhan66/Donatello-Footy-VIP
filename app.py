@@ -3,16 +3,21 @@ import hmac
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 import requests
 from flask import Flask, abort, jsonify, request
 
 import scouting
+import video
+from languages import LANGUAGES, TEXT
 from poster import match_poster
 
 app = Flask(__name__)
@@ -20,6 +25,8 @@ DAY = 86400
 VIP_INVOICE_AGE = 1800
 QUOTE_AGE = 2700
 TELEGRAM_DELETE_WINDOW = 48 * 3600
+VIDEO_LIMIT = 19 * 1024 * 1024
+video_lock = threading.Lock()
 
 
 def setting(name):
@@ -59,6 +66,17 @@ def init_database():
                 sent_at INTEGER NOT NULL,
                 PRIMARY KEY(user_id, message_id)
             );
+            CREATE TABLE IF NOT EXISTS match_material (
+                match_id INTEGER NOT NULL, language TEXT NOT NULL,
+                preview TEXT NOT NULL, analysis TEXT NOT NULL,
+                PRIMARY KEY(match_id, language)
+            );
+            CREATE TABLE IF NOT EXISTS video_assets (
+                kind TEXT PRIMARY KEY, file_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS job_runs (
+                path TEXT PRIMARY KEY, finished_at INTEGER NOT NULL, status INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS preferences (
                 user_id INTEGER PRIMARY KEY, language TEXT NOT NULL
             );
@@ -76,17 +94,19 @@ def now():
     return int(time.time())
 
 
-def telegram(method, *, token_env="BOT_TOKEN", photo=None, **params):
+def telegram(method, *, token_env="BOT_TOKEN", photo=None, clip=None, **params):
     # Avoid logging the request URL because the token is part of it.
     try:
         url = f"https://api.telegram.org/bot{setting(token_env)}/{method}"
-        if photo is None:
+        if photo is None and clip is None:
             result = requests.post(url, json=params, timeout=10)
         else:
             data = {key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list))
                     else value for key, value in params.items()}
-            result = requests.post(url, data=data, files={"photo": ("match.jpg", photo, "image/jpeg")},
-                                   timeout=15)
+            file = {"photo": ("match.jpg", photo, "image/jpeg")} if photo is not None else {
+                "video": ("donatello.mp4", clip, "video/mp4")
+            }
+            result = requests.post(url, data=data, files=file, timeout=20)
         payload = result.json()
     except (requests.RequestException, ValueError):
         raise RuntimeError(f"Telegram {method}: response unavailable") from None
@@ -100,6 +120,25 @@ def authorized(header, env):
     expected = os.environ.get(env)
     if not expected or not supplied or not hmac.compare_digest(supplied, expected):
         abort(401)
+
+
+@app.before_request
+def pause_scheduled_delivery():
+    if request.path in {"/jobs/matches", "/jobs/coupons", "/jobs/free", "/jobs/poll",
+                        "/jobs/results", "/jobs/report", "/jobs/check", "/jobs/expire", "/jobs/video"}:
+        authorized("X-Job-Token", "JOB_TOKEN")
+        if os.environ.get("AUTOMATION_ENABLED") != "1":
+            return jsonify(status="waiting_for_activation")
+
+
+@app.after_request
+def track_refresh(response):
+    if request.path == "/jobs/refresh" and response.status_code != 401:
+        with database() as db:
+            db.execute("""INSERT INTO job_runs VALUES (?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET finished_at = excluded.finished_at, status = excluded.status""",
+                       (request.path, now(), response.status_code))
+    return response
 
 
 def local_time(timestamp=None):
@@ -118,8 +157,7 @@ def bot_button(label, payload):
 
 
 def subscribe_button(language="tr"):
-    text = {"tr": "24 saat VIP satın al", "en": "Buy 24-hour VIP", "ru": "Купить VIP на 24 часа"}
-    return bot_button(text[language], "vip")
+    return bot_button(TEXT[language]["buy"], "vip")
 
 
 def user_language(user):
@@ -133,8 +171,9 @@ def checkout_price():
 
 
 def send_invoice(user):
+    phrases = TEXT[user_language(user)]
     if os.environ.get("STARS_CHECKOUT_ENABLED") != "1":
-        telegram("sendMessage", chat_id=user, text="Продажа VIP пока закрыта.")
+        telegram("sendMessage", chat_id=user, text=phrases["buy_closed"])
         return
     price = checkout_price()
     if price < 1:
@@ -143,10 +182,10 @@ def send_invoice(user):
     with database() as db:
         db.execute("INSERT INTO invoices VALUES (?, ?, ?, ?, NULL, NULL, NULL)",
                    (payload, user, price, now()))
-    telegram("sendInvoice", chat_id=user, title="VIP на 24 часа",
-             description="Разборы матчей в личных сообщениях бота на 24 часа.",
+    telegram("sendInvoice", chat_id=user, title=phrases["buy"],
+             description=phrases["invoice"],
              payload=payload, currency="XTR", provider_token="", start_parameter="vip",
-             prices=[{"label": "VIP на 24 часа", "amount": price}])
+             prices=[{"label": phrases["buy"], "amount": price}])
 
 
 def checkout_matches(invoice, user, details):
@@ -216,28 +255,35 @@ def send_vip_message(user, text, **params):
 
 
 def show_vip_matches(user, match_id=None):
+    language = user_language(user)
+    phrases = TEXT[language]
     with database() as db:
         has_access = active_member(db, user)
         items = []
         if has_access and match_id is None:
             items = db.execute(
-                "SELECT match_id, preview FROM matches WHERE kickoff > ? ORDER BY kickoff LIMIT 3", (now(),)
+                """SELECT matches.match_id, coalesce(match_material.preview, matches.preview) AS preview
+                FROM matches LEFT JOIN match_material ON matches.match_id = match_material.match_id
+                    AND match_material.language = ? WHERE kickoff > ? ORDER BY kickoff LIMIT 3""",
+                (language, now()),
             ).fetchall()
         elif has_access:
             items = db.execute(
-                "SELECT analysis FROM matches WHERE match_id = ?", (match_id,)
+                """SELECT coalesce(match_material.analysis, matches.analysis) AS analysis
+                FROM matches LEFT JOIN match_material ON matches.match_id = match_material.match_id
+                    AND match_material.language = ? WHERE matches.match_id = ?""",
+                (language, match_id),
             ).fetchall()
     if not has_access:
-        telegram("sendMessage", chat_id=user, text="Купите VIP, чтобы открыть разбор.",
-                 reply_markup=subscribe_button())
+        telegram("sendMessage", chat_id=user, text=phrases["need_vip"], reply_markup=subscribe_button(language))
     elif not items:
-        telegram("sendMessage", chat_id=user, text="Разбор пока недоступен.")
+        telegram("sendMessage", chat_id=user, text=phrases["not_ready"])
     elif match_id is not None:
         send_vip_message(user, items[0]["analysis"])
     else:
         for item in items:
             send_vip_message(user, item["preview"],
-                             reply_markup=bot_button("Открыть разбор", f"match_{item['match_id']}"))
+                             reply_markup=bot_button(phrases["analysis"], f"match_{item['match_id']}"))
 
 
 def handle_message(message):
@@ -245,14 +291,16 @@ def handle_message(message):
     if chat.get("type") != "private":
         return
     user = chat["id"]
+    if str(user) == os.environ.get("OWNER_CHAT_ID") and handle_video_upload(message, user):
+        return
     if payment := message.get("successful_payment"):
         if expires := grant_access(user, payment):
             text = local_time(expires).strftime("%d.%m.%Y %H:%M %Z")
             telegram("sendMessage", chat_id=user,
-                     text=f"Оплата принята. VIP действует до {text}. Ближайшие разборы доступны по /matches.")
+                     text=TEXT[user_language(user)]["paid"].format(expires=text))
         return
     command = message.get("text", "").strip()
-    if command in ("/lang tr", "/lang en", "/lang ru"):
+    if command in {f"{prefix}{lang}" for prefix in ("/lang ", "/start lang_") for lang in LANGUAGES}:
         language = command[-2:]
         with database() as db:
             db.execute("""INSERT INTO preferences VALUES (?, ?)
@@ -261,7 +309,10 @@ def handle_message(message):
                    "ru": "Выбран русский язык."}
         telegram("sendMessage", chat_id=user, text=replies[language])
     elif command == "/lang":
-        telegram("sendMessage", chat_id=user, text="Türkçe /lang tr\nEnglish /lang en\nРусский /lang ru")
+        options = [bot_button(label, f"lang_{lang}")["inline_keyboard"][0]
+                   for lang, label in (("tr", "Türkçe"), ("en", "English"), ("ru", "Русский"))]
+        telegram("sendMessage", chat_id=user, text="Dil / Language / Язык",
+                 reply_markup={"inline_keyboard": options})
     elif command in ("/start vip", "/vip"):
         send_invoice(user)
     elif command.startswith("/start match_"):
@@ -271,8 +322,9 @@ def handle_message(message):
     elif command == "/matches":
         show_vip_matches(user)
     elif command in ("/paysupport", "/terms"):
-        text = (f"VIP действует 24 часа с момента оплаты. Материалы приходят в этот чат. "
-                f"Вопросы по оплате и возврату: {setting('PAYMENT_SUPPORT')}.")
+        text = TEXT[user_language(user)]["support"].format(
+            contact=os.environ.get("PAYMENT_SUPPORT", "@donatello_footy_bot")
+        )
         telegram("sendMessage", chat_id=user, text=text)
     elif command.startswith("/start"):
         replies = {
@@ -281,6 +333,25 @@ def handle_message(message):
             "ru": "VIP-разборы футбольных матчей. /vip — доступ, /matches — матчи, /lang — язык, /terms — условия.",
         }
         telegram("sendMessage", chat_id=user, text=replies[user_language(user)])
+
+
+def handle_video_upload(message, user):
+    caption = message.get("caption", "").strip()
+    if caption not in ("/intro", "/outro"):
+        return False
+    clip = message.get("video") or message.get("document")
+    if not clip or not clip.get("file_size") or clip["file_size"] > VIDEO_LIMIT:
+        telegram("sendMessage", chat_id=user, text="Пришли MP4 до 19 МБ с подписью /intro или /outro.")
+        return True
+    mime_type = clip.get("mime_type", "")
+    if mime_type and not mime_type.startswith("video/"):
+        telegram("sendMessage", chat_id=user, text="Этот файл не распознан как видео.")
+        return True
+    with database() as db:
+        db.execute("""INSERT INTO video_assets VALUES (?, ?)
+            ON CONFLICT(kind) DO UPDATE SET file_id = excluded.file_id""", (caption[1:], clip["file_id"]))
+    telegram("sendMessage", chat_id=user, text="Видео сохранено для следующих роликов.")
+    return True
 
 
 @app.post("/telegram")
@@ -318,7 +389,7 @@ def pick_summary(match, language="tr"):
     for option in match.get("best_options", ()):
         label = option.get("labels", {}).get(language) or option.get("label") or option["key"]
         probability = float(option["prob"])
-        prefix = {"tr": "Ana tahmin", "en": "Main pick", "ru": "Основной исход"}[language]
+        prefix = TEXT[language]["main"]
         entries.append(f"{prefix}: {label} · {probability:.1%}" if len(entries) == 1
                        else f"{label} · {probability:.1%}")
     return "\n".join(entries)
@@ -336,37 +407,106 @@ def record_predictions(db, audience, match):
     )
 
 
-def prepare_analysis(match):
-    preview = pick_summary(match)
+def download_video(file_id, destination):
+    file_path = telegram("getFile", file_id=file_id)["file_path"]
+    url = f"https://api.telegram.org/file/bot{setting('BOT_TOKEN')}/{file_path}"
+    try:
+        with requests.get(url, stream=True, timeout=15) as response, destination.open("wb") as output:
+            response.raise_for_status()
+            downloaded = 0
+            for chunk in response.iter_content(chunk_size=65_536):
+                downloaded += len(chunk)
+                if downloaded > VIDEO_LIMIT:
+                    raise RuntimeError("Video exceeds download limit")
+                output.write(chunk)
+    except requests.RequestException:
+        raise RuntimeError("Telegram video download failed") from None
+
+
+def render_video(match, assets, owner, day):
+    try:
+        with TemporaryDirectory() as folder:
+            for kind, file_id in assets.items():
+                download_video(file_id, Path(folder) / f"raw_{kind}")
+            kickoff = local_time(int(match["kickoff_unix"])).strftime("%d.%m · %H:%M")
+            clip = video.build_clip(match, kickoff, folder)
+            if clip.stat().st_size > 49 * 1024 * 1024:
+                raise RuntimeError("Rendered video exceeds Telegram upload limit")
+            telegram("sendVideo", token_env="DIRECTOR_BOT_TOKEN", chat_id=owner,
+                     clip=clip.read_bytes(), caption=pick_summary(match), supports_streaming=True)
+            status = "sent"
+    except (KeyError, RuntimeError, OSError, ValueError):
+        app.logger.warning("Match video render or upload failed")
+        status = "failed"
+    finally:
+        video_lock.release()
+    with database() as db:
+        db.execute("UPDATE deliveries SET status = ? WHERE kind = 'video' AND target = ? AND item = ?",
+                   (status, str(owner), day))
+
+
+@app.post("/jobs/video")
+def marketing_video():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    owner = os.environ.get("OWNER_CHAT_ID")
+    with database() as db:
+        assets = {row["kind"]: row["file_id"] for row in db.execute("SELECT * FROM video_assets")}
+    if not owner or set(assets) != {"intro", "outro"}:
+        return jsonify(status="waiting_for_intro_outro_or_director_chat")
+    try:
+        matches = source_matches()
+    except RuntimeError:
+        return jsonify(status="waiting_for_footy_snapshot"), 503
+    match = next((m for m in matches if m.get("best_options") and int(m["kickoff_unix"]) > now()), None)
+    if not match or not video_lock.acquire(blocking=False):
+        return jsonify(status="nothing_queued")
+    day = local_time().date().isoformat()
+    with database() as db:
+        reserved = db.execute("INSERT OR IGNORE INTO deliveries VALUES ('video', ?, ?, ?, 'sending')",
+                              (owner, day, now())).rowcount
+    if not reserved:
+        video_lock.release()
+        return jsonify(status="already_attempted")
+    threading.Thread(target=render_video, args=(match, assets, int(owner), day), daemon=True).start()
+    return jsonify(status="rendering")
+
+
+def prepare_analysis(match, language, context):
+    phrases = TEXT[language]
     p = match.get("math_projections", {})
-    lines = [preview, "", "Расчётная модель"]
+    lines = [pick_summary(match, language), "", phrases["model"]]
+    corner_stats = (p.get("exp_corners_home"), p.get("exp_corners_away"))
     for label, value in (
-        ("Судья", match.get("referee_name")),
-        ("Среднее жёлтых у судьи", match.get("referee_avg_yellows")),
-        ("Модель — жёлтые за матч", p.get("avg_yellow_total")),
-        ("Модель — ожидаемые голы хозяев", p.get("lam_home")),
-        ("Модель — ожидаемые голы гостей", p.get("lam_away")),
+        ("referee", match.get("referee_name")),
+        ("referee_cards", match.get("referee_avg_yellows")),
+        ("cards", p.get("avg_yellow_total")),
+        ("home_goals", p.get("lam_home")),
+        ("away_goals", p.get("lam_away")),
+        ("corners", sum(corner_stats) if all(value is not None for value in corner_stats) else None),
     ):
         if value is not None and value != "":
             shown = f"{value:.2f}" if isinstance(value, float) else str(value)
-            lines.append(f"{label}: {shown}")
-    context = grounded_context(match)
-    return ("\n".join(lines) + "\n\n" + context)[:3900]
+            lines.append(f"{phrases[label]}: {shown}")
+    notes, urls = context
+    lines += ["", phrases["context"], notes.get(language) or phrases["missing"]]
+    if urls:
+        lines += ["", phrases["sources"], *urls]
+    return "\n".join(lines)[:3900]
 
 
 def grounded_context(match):
-    fallback = "Составы, дисквалификации и мотивация — нет подтверждённых данных."
+    fallback = ({}, [])
     identity = {key: match.get(key) for key in (
         "home_name", "away_name", "league_name", "kickoff_unix", "referee_name"
     )}
     identity["math_summary"] = match.get("compact_brief")
     prompt = (
-        "Краткий предматчевый разбор на русском для указанного матча. "
+        "Подготовь предматчевый разбор. Верни JSON с тремя строками: ru (русский), tr (турецкий), en (английский). "
         "Проверь актуальные назначения судьи, официальные или ожидаемые составы, "
         "дисквалификации и турнирную мотивацию через поиск. "
         "Различай подтверждённый состав и прогноз. Для каждого подтверждения укажи "
         "название источника и дату. Если информации нет, прямо так и укажи. "
-        "Не пересчитывай вероятности, не давай гарантий, максимум 170 слов. "
+        "Не пересчитывай вероятности, не давай гарантий, максимум 170 слов на каждый язык. "
         + json.dumps(identity, ensure_ascii=False)
     )
     try:
@@ -375,8 +515,9 @@ def grounded_context(match):
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             headers={"x-goog-api-key": setting("GEMINI_API_KEY")},
             json={"contents": [{"parts": [{"text": prompt}]}],
-                  "tools": [{"google_search": {}}]},
-            timeout=20,
+                  "tools": [{"google_search": {}}],
+                  "generationConfig": {"maxOutputTokens": 3500}},
+            timeout=26,
         )
         response.raise_for_status()
         candidate = response.json()["candidates"][0]
@@ -387,13 +528,16 @@ def grounded_context(match):
                     if "text" in part and not part.get("thought")]
         if not urls or not variants:
             return fallback
-        return "Контекст Gemini\n" + "\n".join(variants)[:1800] + "\nИсточники\n" + "\n".join(urls[:4])
-    except (requests.RequestException, KeyError, IndexError, ValueError):
+        body = "\n".join(variants).strip()
+        fence = chr(96) * 3
+        notes = json.loads(body.removeprefix(fence + "json").removeprefix(fence).removesuffix(fence).strip())
+        return ({lang: notes[lang][:1900] for lang in LANGUAGES if isinstance(notes.get(lang), str)}, urls[:4])
+    except (requests.RequestException, KeyError, AttributeError, IndexError, ValueError):
         app.logger.warning("Grounded context unavailable for match %s", match.get("match_id"))
         return fallback
 
 
-def send_once(kind, target, item, text, *, photo=None, **params):
+def send_once(kind, target, item, text, *, photo=None, poll_options=None, **params):
     with database() as db:
         attempt = db.execute(
             "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, ?, 'sending')",
@@ -410,6 +554,9 @@ def send_once(kind, target, item, text, *, photo=None, **params):
             status = "sent"
         elif photo:
             telegram("sendPhoto", chat_id=target, caption=text[:1024], photo=photo, **params)
+            status = "sent"
+        elif poll_options:
+            telegram("sendPoll", chat_id=target, question=text, options=poll_options, **params)
             status = "sent"
         else:
             telegram("sendMessage", chat_id=target, text=text, **params)
@@ -437,18 +584,25 @@ def collect_matches():
         match_id, kickoff = int(match["match_id"]), int(match["kickoff_unix"])
         if not 0 < kickoff - now() <= 3600 or match_id in known or not match.get("best_options"):
             continue
-        analysis = prepare_analysis(match)
+        context = grounded_context(match)
+        materials = {lang: (pick_summary(match, lang), prepare_analysis(match, lang, context))
+                     for lang in LANGUAGES}
         with database() as db:
             inserted = db.execute("INSERT OR IGNORE INTO matches VALUES (?, ?, ?, ?)",
-                                  (match_id, kickoff, pick_summary(match), analysis)).rowcount
+                                  (match_id, kickoff, *materials["ru"])).rowcount
             if inserted:
                 record_predictions(db, "vip", match)
+                db.executemany("INSERT INTO match_material VALUES (?, ?, ?, ?)",
+                               [(match_id, lang, *material) for lang, material in materials.items()])
         prepared += 1
         if prepared >= 2:
             break
     with database() as db:
         items = db.execute("SELECT * FROM matches WHERE kickoff > ? ORDER BY kickoff", (now(),)).fetchall()
-        members = db.execute("SELECT * FROM members WHERE expires_at > ?", (now(),)).fetchall()
+        members = db.execute("""SELECT members.*, coalesce(preferences.language, 'tr') AS language
+            FROM members LEFT JOIN preferences USING(user_id) WHERE expires_at > ?""", (now(),)).fetchall()
+        previews = {(row["match_id"], row["language"]): row["preview"]
+                    for row in db.execute("SELECT match_id, language, preview FROM match_material")}
     sent = 0
     for item in items:
         if owner := os.environ.get("OWNER_CHAT_ID"):
@@ -456,8 +610,10 @@ def collect_matches():
                       link_preview_options={"is_disabled": True})
         for member in members:
             if member["expires_at"] > now():
-                sent += send_once("vip", member["user_id"], item["match_id"], item["preview"],
-                                  reply_markup=bot_button("Открыть разбор", f"match_{item['match_id']}"))
+                language = member["language"]
+                preview = previews.get((item["match_id"], language), item["preview"])
+                sent += send_once("vip", member["user_id"], item["match_id"], preview,
+                                  reply_markup=bot_button(TEXT[language]["analysis"], f"match_{item['match_id']}"))
     return jsonify(prepared=prepared, vip_messages=sent)
 
 
@@ -476,7 +632,8 @@ def publish_coupon():
         match_ids = {row["match_id"] for row in db.execute(
             "SELECT match_id FROM matches WHERE kickoff > ?", (now(),)
         )}
-        members = db.execute("SELECT user_id FROM members WHERE expires_at > ?", (now(),)).fetchall()
+        members = db.execute("""SELECT members.user_id, coalesce(preferences.language, 'tr') AS language
+            FROM members LEFT JOIN preferences USING(user_id) WHERE expires_at > ?""", (now(),)).fetchall()
     if len(match_ids) < 2 or not members:
         return jsonify(sent=0)
     try:
@@ -485,13 +642,17 @@ def publish_coupon():
         return jsonify(status="waiting_for_footy_snapshot"), 503
     if not coupon:
         return jsonify(sent=0)
-    lines = ["VIP kombine"]
-    for leg in coupon["legs"]:
-        lines.append(f"{leg['home_name']} — {leg['away_name']}: {leg['labels']['tr']}")
-    lines.append(f"Toplam oran {coupon['odds']:.2f} · model tahmini {coupon['probability']:.1%}")
+    def coupon_text(language):
+        phrases = TEXT[language]
+        lines = [phrases["combo"]]
+        for leg in coupon["legs"]:
+            lines.append(f"{leg['home_name']} — {leg['away_name']}: {leg['labels'][language]}")
+        lines.append(phrases["combo_metrics"].format(odds=coupon["odds"], probability=coupon["probability"]))
+        return "\n".join(lines)
+
     # One coupon per user's local day.
     sent = sum(send_once("vip", member["user_id"], f"coupon_{local_time().date()}",
-                         "\n".join(lines)) for member in members)
+                         coupon_text(member["language"])) for member in members)
     return jsonify(sent=sent)
 
 
@@ -542,9 +703,9 @@ def expire():
         with database() as db:
             renewed = active_member(db, user)
         if not renewed:
+            phrases = TEXT[user_language(user)]
             prompted += send_once("renewal", user, member["expires_at"],
-                                  "VIP-доступ закончился. Продлить ещё на 24 часа?",
-                                  reply_markup=bot_button("Продлить на 24 часа", "vip"))
+                                  phrases["expired"], reply_markup=bot_button(phrases["renew"], "vip"))
     return jsonify(messages_removed=removed, outside_delete_window=too_old,
                    renewal_notices=prompted, removal_errors=errors)
 
@@ -577,9 +738,47 @@ def publish_free():
         photo = match_poster(match["home_name"], match["away_name"], match["league_name"],
                              local_time(int(match["kickoff_unix"])).strftime("%d.%m · %H:%M"),
                              float(match["best_options"][0]["prob"]))
-        sent += send_once("free", target, match["match_id"], pick_summary(match), photo=photo,
+        caption = marketing_headline(match) + "\n\n" + pick_summary(match)
+        sent += send_once("free", target, match["match_id"], caption, photo=photo,
                           reply_markup=subscribe_button("tr"))
     return jsonify(published=bool(sent), matches=sent)
+
+
+def marketing_headline(match):
+    if not os.environ.get("GEMINI_API_KEY"):
+        return "Maç öncesi radar"
+    prompt = ("Türkçe, doğal ve en fazla 9 kelimelik futbol paylaşımı başlığı yaz. "
+              "Sadece başlık. Skor, yüzde, garanti, oran ve oyuncu iddiası yazma. "
+              f"Maç: {match['home_name']} - {match['away_name']}.")
+    try:
+        model = setting("GEMINI_MODEL")
+        response = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": setting("GEMINI_API_KEY")},
+            json={"contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"maxOutputTokens": 110}},
+            timeout=10,
+        )
+        response.raise_for_status()
+        parts = response.json()["candidates"][0]["content"]["parts"]
+        headline = next(part["text"].strip() for part in parts if part.get("text") and not part.get("thought"))
+        if headline and len(headline) <= 100 and "\n" not in headline and not any(c.isdigit() for c in headline):
+            return headline
+    except (requests.RequestException, StopIteration, KeyError, IndexError, ValueError):
+        app.logger.warning("Marketing headline generation unavailable")
+    return "Maç öncesi radar"
+
+
+@app.post("/jobs/poll")
+def publish_poll():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    group = setting("FREE_CHAT_ID")
+    target = group if group.startswith("@") else int(group)
+    question = "Bir sonraki maç analizinde hangi detayı görmek istersiniz?"
+    options = [{"text": choice} for choice in ("Kadro ve kanatlar", "Hakem ve kartlar", "Korner analizi")]
+    sent = send_once("poll", target, local_time().date().isoformat(), question,
+                     poll_options=options, is_anonymous=True)
+    return jsonify(published=sent)
 
 
 def final_score(match):
@@ -599,6 +798,13 @@ def settle_results():
             AND EXISTS (
                 SELECT 1 FROM deliveries WHERE kind = predictions.audience
                 AND item = CAST(predictions.match_id AS TEXT) AND status = 'sent'
+            )
+            AND (
+                state IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM deliveries
+                    WHERE kind = CASE predictions.audience WHEN 'free' THEN 'free_score' ELSE 'vip' END
+                    AND item = 'final_' || predictions.match_id AND status = 'sent'
+                )
             )
             ORDER BY kickoff
         """, (now() - 3 * DAY, now())).fetchall()
@@ -637,26 +843,29 @@ def send_score_update(prediction, raw):
         return 0
     if state is None and str(raw.get("status", "")).lower() in {"complete", "completed", "finished", "ft"}:
         return 0
-    standings = {"won": "Ana tahmin tuttu.", "lost": "Ana tahmin tutmadı.", "void": "Tahmin iptal/iade."}
-    text = f"{raw.get('home_name', 'Ev sahibi')} — {raw.get('away_name', 'Deplasman')}"
-    if state:
-        text += (f"\nMaç sonucu: {score}" if score else "\nMaç iptal edildi") + f"\n{standings[state]}"
-        item = f"final_{match_id}"
-    else:
-        text += f"\nGüncel skor: {score}"
-        item = f"score_{match_id}_{score}"
+    title = f"{raw.get('home_name', 'Home')} — {raw.get('away_name', 'Away')}"
+    item = f"final_{match_id}" if state else f"score_{match_id}_{score}"
+
+    def score_text(language):
+        phrases = TEXT[language]
+        if state:
+            outcome = f"{phrases['final']}: {score}" if score else phrases["cancelled"]
+            return f"{title}\n{outcome}\n{phrases[state]}"
+        return f"{title}\n{phrases['score']}: {score}"
+
     if prediction["audience"] == "free":
         group = setting("FREE_CHAT_ID")
         target = group if group.startswith("@") else int(group)
-        return send_once("free_score", target, item, text)
+        return send_once("free_score", target, item, score_text("tr"))
     with database() as db:
         recipients = db.execute("""
-            SELECT members.user_id FROM members JOIN deliveries
+            SELECT members.user_id, coalesce(preferences.language, 'tr') AS language
+            FROM members LEFT JOIN preferences USING(user_id) JOIN deliveries
             ON CAST(members.user_id AS TEXT) = deliveries.target
             WHERE members.expires_at > ? AND deliveries.kind = 'vip'
                 AND deliveries.item = ? AND deliveries.status = 'sent'
         """, (now(), str(match_id))).fetchall()
-    return sum(send_once("vip", row["user_id"], item, text) for row in recipients)
+    return sum(send_once("vip", row["user_id"], item, score_text(row["language"])) for row in recipients)
 
 
 def outcome_counts(db, audience, start, end):
@@ -693,7 +902,8 @@ def report():
         starts = day_start()
         vip = outcome_counts(db, "vip", starts, starts + DAY)
         free = outcome_counts(db, "free", starts, starts + DAY)
-        subscribers = db.execute("SELECT user_id FROM members WHERE expires_at > ?", (now(),)).fetchall()
+        subscribers = db.execute("""SELECT members.user_id, coalesce(preferences.language, 'tr') AS language
+            FROM members LEFT JOIN preferences USING(user_id) WHERE expires_at > ?""", (now(),)).fetchall()
     report_lines = [
         "Сводка за последние 24 часа",
         f"Покупок VIP: {paid} · получено Stars: {stars} · активных VIP: {active}",
@@ -702,10 +912,11 @@ def report():
     for title, values in (("VIP", vip), ("Бесплатная группа", free)):
         report_lines.append(f"{title}: {values.get('won', 0)} зашло, {values.get('lost', 0)} не зашло, "
                             f"{values.get('pending', 0)} в ожидании, {values.get('void', 0)} отменено")
-    names = {"free": "Бесплатная группа", "free_score": "Счёт в бесплатной группе",
+    names = {"free": "Бесплатная группа", "free_score": "Счёт в бесплатной группе", "poll": "Опросы",
              "free_announcement": "Анонсы", "vip": "VIP",
              "report": "Отчёт", "control": "Контролёр",
-             "director_match": "Разборы для Бориса", "renewal": "Предложения продлить VIP"}
+             "director_match": "Разборы для Бориса", "renewal": "Предложения продлить VIP",
+             "video": "Ролики"}
     statuses = {"sent": "доставлено", "failed": "сбой", "sending": "доставка не подтверждена",
                 "skipped": "доступ закончился"}
     for row in counts:
@@ -714,10 +925,10 @@ def report():
     director_sent = False
     if owner := os.environ.get("OWNER_CHAT_ID"):
         director_sent = send_once("report", int(owner), local_day, "\n".join(report_lines))
-    vip_digest = (f"VIP gün özeti · {local_day}\n"
-                  f"{sum(vip.values())} tahmin · {vip.get('won', 0)} tuttu · {vip.get('lost', 0)} tutmadı\n"
-                  f"Bekleyen: {vip.get('pending', 0)} · İptal/iade: {vip.get('void', 0)}")
-    vip_sent = sum(send_once("vip", row["user_id"], f"digest_{local_day}", vip_digest)
+    digest_data = {"day": local_day, "total": sum(vip.values()),
+                   **{state: vip.get(state, 0) for state in ("won", "lost", "pending", "void")}}
+    vip_sent = sum(send_once("vip", row["user_id"], f"digest_{local_day}",
+                             TEXT[row["language"]]["digest"].format(**digest_data))
                    for row in subscribers) if vip else 0
     return jsonify(sent=director_sent, vip_summaries=vip_sent)
 
@@ -783,12 +994,16 @@ def preflight():
         director = telegram("getMe", token_env="DIRECTOR_BOT_TOKEN").get("username")
     except (KeyError, RuntimeError):
         pass
+    with database() as db:
+        refresh = db.execute("SELECT finished_at, status FROM job_runs WHERE path = '/jobs/refresh'").fetchone()
     return jsonify(
         telegram_webhook=webhook_ready, free_group_ready=group_ready,
         director_bot=director, director_chat_set=bool(os.environ.get("OWNER_CHAT_ID")),
         footy_key_set=bool(os.environ.get("FOOTYSTATS_API_KEY")),
         gemini_key_set=bool(os.environ.get("GEMINI_API_KEY")),
         checkout_enabled=os.environ.get("STARS_CHECKOUT_ENABLED") == "1",
+        automation_enabled=os.environ.get("AUTOMATION_ENABLED") == "1",
+        last_scheduled_refresh=dict(refresh) if refresh else None,
     )
 
 

@@ -8,19 +8,22 @@ os.environ["DATABASE_PATH"] = os.path.join(test_directory.name, "vip.sqlite3")
 
 import app as service
 import scouting
+from combo_builder import build_target_coupons, select_top12_options
+from data_fetcher import FootyStatsFetcher
+from matchup_analyzer import MatchupAnalyzer
 
 
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         with service.database() as db:
             for table in ("invoices", "members", "matches", "deliveries", "vip_messages",
-                          "preferences", "predictions"):
+                          "preferences", "predictions", "match_material"):
                 db.execute(f"DELETE FROM {table}")
         self.environment = patch.dict(os.environ, {
             "TELEGRAM_WEBHOOK_SECRET": "test-hook", "JOB_TOKEN": "test-job",
             "BOT_USERNAME": "donatello_footy_bot", "FREE_CHAT_ID": "-123456",
             "OWNER_CHAT_ID": "89", "VIP_STARS_PRICE": "350", "STARS_CHECKOUT_ENABLED": "1",
-            "BOT_TIMEZONE": "Europe/Istanbul",
+            "BOT_TIMEZONE": "Europe/Istanbul", "AUTOMATION_ENABLED": "1",
         })
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -69,7 +72,7 @@ class ServiceTest(unittest.TestCase):
             expiry = db.execute("SELECT expires_at FROM members").fetchone()[0]
         self.assertAlmostEqual(expiry, service.now() + 86400, delta=2)
         with patch.object(service, "source_matches", return_value=[self.match]), patch.object(
-            service, "grounded_context", return_value="Context"
+            service, "grounded_context", return_value=({"tr": "Context"}, [])
         ):
             self.assertEqual(self.job("matches").json, {"prepared": 1, "vip_messages": 1})
             self.assertEqual(self.job("matches").json, {"prepared": 0, "vip_messages": 0})
@@ -92,6 +95,40 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(scouting.settle_pick("away_win", data), "lost")
         self.assertIsNone(scouting.settle_pick("corners_over_95", data))
         self.assertEqual(scouting.settle_pick("away_win", {"status": "cancelled"}), "void")
+
+    def test_model_and_combo_from_footystats_fixture(self):
+        fetcher = FootyStatsFetcher(api_key="test-only")
+        history = []
+        upcoming = []
+        for pair, (strong, weak) in enumerate(((11, 12), (21, 22)), 1):
+            for offset in range(16):
+                home, away = (strong, weak) if offset % 2 else (weak, strong)
+                home_wins = home == strong
+                history.append({
+                    "id": pair * 100 + offset, "competition_id": 1,
+                    "date_unix": service.now() - (offset + 1) * 86400, "status": "complete",
+                    "homeID": home, "awayID": away, "homeGoalCount": 3 if home_wins else 0,
+                    "awayGoalCount": 0 if home_wins else 3, "team_a_xg": 2.5 if home_wins else .4,
+                    "team_b_xg": .4 if home_wins else 2.5, "team_a_corners": 6,
+                    "team_b_corners": 4, "team_a_yellow_cards": 2, "team_b_yellow_cards": 1,
+                })
+            upcoming.append({
+                "id": pair, "competition_id": 1, "date_unix": service.now() + 3400 + 120 * pair,
+                "homeID": strong, "awayID": weak, "home_name": f"Home-{strong}",
+                "away_name": f"Away-{weak}", "odds_ft_1": 1.80, "odds_ft_x": 3.5, "odds_ft_2": 4.60,
+                "odds_ft_over25": 1.65,
+            })
+        with patch.object(fetcher, "get_league_matches", return_value=history), patch.object(
+            fetcher, "get_league_meta", return_value={"name": "Fixture League", "class_code": "A"}
+        ):
+            analyses = MatchupAnalyzer(fetcher).analyze_matches_batch(upcoming)
+        self.assertEqual(len(analyses), 2)
+        first = scouting.match_data(analyses[0])
+        self.assertGreater(first["math_projections"]["lam_home"], 1)
+        self.assertTrue(first["best_options"])
+        coupon = build_target_coupons(select_top12_options(analyses), targets=(2.5,))[2.5]
+        self.assertEqual(len(coupon.legs), 2)
+        self.assertEqual({leg.primary.match_id for leg in coupon.legs}, {1, 2})
 
 
 if __name__ == "__main__":
