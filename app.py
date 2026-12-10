@@ -13,6 +13,7 @@ import requests
 from flask import Flask, abort, jsonify, request
 
 import scouting
+from poster import match_poster
 
 app = Flask(__name__)
 DAY = 86400
@@ -75,13 +76,17 @@ def now():
     return int(time.time())
 
 
-def telegram(method, *, token_env="BOT_TOKEN", **params):
+def telegram(method, *, token_env="BOT_TOKEN", photo=None, **params):
     # Avoid logging the request URL because the token is part of it.
     try:
-        result = requests.post(
-            f"https://api.telegram.org/bot{setting(token_env)}/{method}",
-            json=params, timeout=10,
-        )
+        url = f"https://api.telegram.org/bot{setting(token_env)}/{method}"
+        if photo is None:
+            result = requests.post(url, json=params, timeout=10)
+        else:
+            data = {key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list))
+                    else value for key, value in params.items()}
+            result = requests.post(url, data=data, files={"photo": ("match.jpg", photo, "image/jpeg")},
+                                   timeout=15)
         payload = result.json()
     except (requests.RequestException, ValueError):
         raise RuntimeError(f"Telegram {method}: response unavailable") from None
@@ -199,13 +204,12 @@ def active_member(db, user):
 
 
 def send_vip_message(user, text, **params):
-    # Serialize access checks with simultaneous renewal and expiry processing.
     with database() as db:
-        db.execute("BEGIN IMMEDIATE")
         if not active_member(db, user):
             return False
-        message = telegram("sendMessage", chat_id=user, text=text, protect_content=True,
-                           link_preview_options={"is_disabled": True}, **params)
+    message = telegram("sendMessage", chat_id=user, text=text, protect_content=True,
+                       link_preview_options={"is_disabled": True}, **params)
+    with database() as db:
         db.execute("INSERT INTO vip_messages VALUES (?, ?, ?)",
                    (user, message["message_id"], now()))
     return True
@@ -389,7 +393,7 @@ def grounded_context(match):
         return fallback
 
 
-def send_once(kind, target, item, text, **params):
+def send_once(kind, target, item, text, *, photo=None, **params):
     with database() as db:
         attempt = db.execute(
             "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, ?, 'sending')",
@@ -403,6 +407,9 @@ def send_once(kind, target, item, text, **params):
             status = "sent" if send_vip_message(target, text, **params) else "skipped"
         elif kind in ("report", "control", "director_match"):
             telegram("sendMessage", token_env="DIRECTOR_BOT_TOKEN", chat_id=target, text=text, **params)
+            status = "sent"
+        elif photo:
+            telegram("sendPhoto", chat_id=target, caption=text[:1024], photo=photo, **params)
             status = "sent"
         else:
             telegram("sendMessage", chat_id=target, text=text, **params)
@@ -545,7 +552,10 @@ def expire():
 @app.post("/jobs/free")
 def publish_free():
     authorized("X-Job-Token", "JOB_TOKEN")
-    matches = [match for match in source_matches() if int(match["kickoff_unix"]) > now()]
+    try:
+        matches = [match for match in source_matches() if int(match["kickoff_unix"]) > now()]
+    except RuntimeError:
+        return jsonify(status="waiting_for_footy_snapshot"), 503
     if not matches:
         return jsonify(published=False)
     day = local_time().date()
@@ -562,8 +572,13 @@ def publish_free():
         db.execute("BEGIN IMMEDIATE")
         for match in selected:
             record_predictions(db, "free", match)
-    sent = sum(send_once("free", target, match["match_id"], pick_summary(match),
-                         reply_markup=subscribe_button("tr")) for match in selected)
+    sent = 0
+    for match in selected:
+        photo = match_poster(match["home_name"], match["away_name"], match["league_name"],
+                             local_time(int(match["kickoff_unix"])).strftime("%d.%m · %H:%M"),
+                             float(match["best_options"][0]["prob"]))
+        sent += send_once("free", target, match["match_id"], pick_summary(match), photo=photo,
+                          reply_markup=subscribe_button("tr"))
     return jsonify(published=bool(sent), matches=sent)
 
 
@@ -580,7 +595,11 @@ def settle_results():
     authorized("X-Job-Token", "JOB_TOKEN")
     with database() as db:
         due = db.execute("""
-            SELECT * FROM predictions WHERE kickoff BETWEEN ? AND ? AND state IS NULL
+            SELECT * FROM predictions WHERE kickoff BETWEEN ? AND ? AND is_primary = 1
+            AND EXISTS (
+                SELECT 1 FROM deliveries WHERE kind = predictions.audience
+                AND item = CAST(predictions.match_id AS TEXT) AND status = 'sent'
+            )
             ORDER BY kickoff
         """, (now() - 3 * DAY, now())).fetchall()
     if not due:
@@ -589,9 +608,11 @@ def settle_results():
         results = scouting.result_data({row["kickoff"] for row in due})
     except (RuntimeError, ValueError):
         return jsonify(status="waiting_for_footy_results"), 503
-    updated = 0
+    published = updated = 0
     with database() as db:
-        for prediction in due:
+        all_picks = db.execute("SELECT * FROM predictions WHERE kickoff BETWEEN ? AND ? AND state IS NULL",
+                              (now() - 3 * DAY, now())).fetchall()
+        for prediction in all_picks:
             raw = results.get(prediction["match_id"], {})
             state = scouting.settle_pick(prediction["market_key"], raw)
             if state:
@@ -600,7 +621,42 @@ def settle_results():
                     WHERE audience = ? AND match_id = ? AND market_key = ? AND state IS NULL
                 """, (state, final_score(raw) if state != "void" else None, now(),
                       prediction["audience"], prediction["match_id"], prediction["market_key"])).rowcount
-    return jsonify(resolved=updated)
+    for prediction in due:
+        raw = results.get(prediction["match_id"])
+        if not raw:
+            continue
+        published += send_score_update(prediction, raw)
+    return jsonify(resolved=updated, score_messages=published)
+
+
+def send_score_update(prediction, raw):
+    match_id = prediction["match_id"]
+    score = final_score(raw)
+    state = scouting.settle_pick(prediction["market_key"], raw)
+    if state is None and (not score or score == "0:0" or now() - prediction["kickoff"] > 3 * 3600):
+        return 0
+    if state is None and str(raw.get("status", "")).lower() in {"complete", "completed", "finished", "ft"}:
+        return 0
+    standings = {"won": "Ana tahmin tuttu.", "lost": "Ana tahmin tutmadı.", "void": "Tahmin iptal/iade."}
+    text = f"{raw.get('home_name', 'Ev sahibi')} — {raw.get('away_name', 'Deplasman')}"
+    if state:
+        text += (f"\nMaç sonucu: {score}" if score else "\nMaç iptal edildi") + f"\n{standings[state]}"
+        item = f"final_{match_id}"
+    else:
+        text += f"\nGüncel skor: {score}"
+        item = f"score_{match_id}_{score}"
+    if prediction["audience"] == "free":
+        group = setting("FREE_CHAT_ID")
+        target = group if group.startswith("@") else int(group)
+        return send_once("free_score", target, item, text)
+    with database() as db:
+        recipients = db.execute("""
+            SELECT members.user_id FROM members JOIN deliveries
+            ON CAST(members.user_id AS TEXT) = deliveries.target
+            WHERE members.expires_at > ? AND deliveries.kind = 'vip'
+                AND deliveries.item = ? AND deliveries.status = 'sent'
+        """, (now(), str(match_id))).fetchall()
+    return sum(send_once("vip", row["user_id"], item, text) for row in recipients)
 
 
 def outcome_counts(db, audience, start, end):
@@ -646,7 +702,8 @@ def report():
     for title, values in (("VIP", vip), ("Бесплатная группа", free)):
         report_lines.append(f"{title}: {values.get('won', 0)} зашло, {values.get('lost', 0)} не зашло, "
                             f"{values.get('pending', 0)} в ожидании, {values.get('void', 0)} отменено")
-    names = {"free": "Бесплатная группа", "free_announcement": "Анонсы", "vip": "VIP",
+    names = {"free": "Бесплатная группа", "free_score": "Счёт в бесплатной группе",
+             "free_announcement": "Анонсы", "vip": "VIP",
              "report": "Отчёт", "control": "Контролёр",
              "director_match": "Разборы для Бориса", "renewal": "Предложения продлить VIP"}
     statuses = {"sent": "доставлено", "failed": "сбой", "sending": "доставка не подтверждена",
@@ -702,6 +759,37 @@ def configure_telegram():
     telegram("setWebhook", url=webhook_url, secret_token=setting("TELEGRAM_WEBHOOK_SECRET"),
              allowed_updates=["message", "pre_checkout_query"])
     return jsonify(configured=True, username=username)
+
+
+@app.post("/jobs/preflight")
+def preflight():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    group_ready = False
+    webhook_ready = False
+    director = None
+    try:
+        bot = telegram("getMe")
+        group = setting("FREE_CHAT_ID")
+        target = group if group.startswith("@") else int(group)
+        membership = telegram("getChatMember", chat_id=target, user_id=bot["id"])
+        group_ready = (membership.get("status") in {"administrator", "creator"}
+                       and membership.get("can_post_messages", True))
+        webhook_ready = telegram("getWebhookInfo").get("url") == (
+            f"https://{setting('RAILWAY_PUBLIC_DOMAIN')}/telegram"
+        )
+    except (KeyError, ValueError, RuntimeError):
+        pass
+    try:
+        director = telegram("getMe", token_env="DIRECTOR_BOT_TOKEN").get("username")
+    except (KeyError, RuntimeError):
+        pass
+    return jsonify(
+        telegram_webhook=webhook_ready, free_group_ready=group_ready,
+        director_bot=director, director_chat_set=bool(os.environ.get("OWNER_CHAT_ID")),
+        footy_key_set=bool(os.environ.get("FOOTYSTATS_API_KEY")),
+        gemini_key_set=bool(os.environ.get("GEMINI_API_KEY")),
+        checkout_enabled=os.environ.get("STARS_CHECKOUT_ENABLED") == "1",
+    )
 
 
 @app.get("/health")

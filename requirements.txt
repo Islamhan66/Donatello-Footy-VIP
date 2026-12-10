@@ -1,3 +1,4 @@
 Flask>=3.1,<4
 gunicorn>=23,<26
 requests>=2.32,<3
+Pillow>=11,<14

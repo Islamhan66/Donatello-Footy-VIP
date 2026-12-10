@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 data="${N8N_USER_FOLDER:-/home/node}/.n8n"
+if [ "$(id -u)" = 0 ]; then
+    mkdir -p "$data"
+    chown -R node:node "$data"
+    exec su -s /bin/sh node -c 'exec /bin/sh /opt/footy/start.sh'
+fi
 marker="$data/donatello-schedule"
 revision="$(sha256sum /opt/footy/n8n-workflow.json | cut -d ' ' -f 1):${ACTIVATE_WORKFLOW:-0}"
 mkdir -p "$data"
