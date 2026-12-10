@@ -1,6 +1,9 @@
 import os
 import tempfile
 import unittest
+import hashlib
+import hmac
+import json
 from unittest.mock import patch
 
 test_directory = tempfile.TemporaryDirectory()
@@ -17,7 +20,7 @@ from matchup_analyzer import MatchupAnalyzer
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         with service.database() as db:
-            for table in ("invoices", "members", "matches", "deliveries", "vip_messages",
+            for table in ("invoices", "crypto_invoices", "members", "matches", "deliveries", "vip_messages",
                           "preferences", "predictions", "match_material"):
                 db.execute(f"DELETE FROM {table}")
         self.environment = patch.dict(os.environ, {
@@ -89,6 +92,44 @@ class ServiceTest(unittest.TestCase):
     def test_report_uses_director_token(self):
         self.assertTrue(self.job("report").json["sent"])
         self.assertEqual(self.telegram.call_args.kwargs["token_env"], "DIRECTOR_BOT_TOKEN")
+
+    def test_free_pause_preserves_other_jobs(self):
+        with patch.dict(os.environ, {"FREE_PUBLICATION_ENABLED": "0"}):
+            for job in ("free", "poll"):
+                self.assertEqual(self.job(job).json["status"], "waiting_for_free_group_format")
+            self.assertTrue(self.job("report").json["sent"])
+
+    def test_crypto_signed_payment_checks_amount_and_is_idempotent(self):
+        with patch.dict(os.environ, {"CRYPTO_PAY_API_TOKEN": "test-crypto-key"}):
+            with patch.object(service.crypto_pay, "create_invoice", return_value={
+                "invoice_id": 101, "bot_invoice_url": "https://t.me/CryptoBot?start=example",
+            }):
+                response = self.client.post("/jobs/crypto-invoice", headers={"X-Job-Token": "test-job"},
+                                            json={"user_id": 10})
+            self.assertEqual(response.json["amount"], "5.00")
+            with service.database() as db:
+                payload = db.execute("SELECT payload FROM crypto_invoices").fetchone()["payload"]
+            event = {"update_type": "invoice_paid", "payload": {
+                "invoice_id": 101, "payload": payload, "status": "paid",
+                "currency_type": "fiat", "fiat": "USD", "amount": "2.00",
+            }}
+
+            def webhook(valid=True):
+                body = json.dumps(event).encode()
+                key = hashlib.sha256(b"test-crypto-key").digest()
+                signature = hmac.new(key, body, hashlib.sha256).hexdigest() if valid else "invalid"
+                return self.client.post("/crypto/webhook", data=body, content_type="application/json",
+                                        headers={"Crypto-Pay-API-Signature": signature})
+
+            self.assertEqual(webhook(False).status_code, 401)
+            self.assertFalse(webhook().json["credited"])
+            event["payload"]["amount"] = "5"
+            self.assertTrue(webhook().json["credited"])
+            self.assertFalse(webhook().json["credited"])
+            with service.database() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM members").fetchone()[0], 1)
+                until = db.execute("SELECT expires_at FROM members WHERE user_id = 10").fetchone()[0]
+            self.assertAlmostEqual(until, service.now() + service.DAY, delta=2)
 
     def test_free_poster_private_pick_and_final_score(self):
         base = 1796904000

@@ -18,6 +18,7 @@ from flask import Flask, abort, jsonify, request
 
 import scouting
 import video
+import crypto_pay
 from calibration import audit_corners
 from languages import LANGUAGES, TEXT
 from poster import match_poster
@@ -54,6 +55,11 @@ def init_database():
             );
             CREATE TABLE IF NOT EXISTS members (
                 user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS crypto_invoices (
+                invoice_id INTEGER PRIMARY KEY, payload TEXT UNIQUE NOT NULL,
+                user_id INTEGER NOT NULL, amount TEXT NOT NULL, created_at INTEGER NOT NULL,
+                paid_at INTEGER
             );
             CREATE TABLE IF NOT EXISTS matches (
                 match_id INTEGER PRIMARY KEY, kickoff INTEGER NOT NULL,
@@ -267,14 +273,16 @@ def grant_access(user, payment):
             "SELECT 1 FROM invoices WHERE charge = ?", (charge,)
         ).fetchone():
             return None
-        member = db.execute("SELECT expires_at FROM members WHERE user_id = ?",
-                            (user,)).fetchone()
-        expires = max(now(), member["expires_at"] if member else 0) + DAY
         db.execute("UPDATE invoices SET charge = ?, paid_at = ? WHERE payload = ?",
                    (charge, now(), invoice["payload"]))
-        db.execute("""INSERT INTO members VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET expires_at = excluded.expires_at""",
-                   (user, expires))
+        return extend_access(db, user)
+
+
+def extend_access(db, user):
+    member = db.execute("SELECT expires_at FROM members WHERE user_id = ?", (user,)).fetchone()
+    expires = max(now(), member["expires_at"] if member else 0) + DAY
+    db.execute("""INSERT INTO members VALUES (?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET expires_at = excluded.expires_at""", (user, expires))
     return expires
 
 
@@ -429,6 +437,86 @@ def director_webhook():
     command = message.get("text", "").strip()
     pair_director_owner(chat["id"], command, "DIRECTOR_BOT_TOKEN")
     return jsonify(ok=True)
+
+
+def credit_crypto_invoice(invoice):
+    try:
+        invoice_id = int(invoice["invoice_id"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        recorded = db.execute("SELECT * FROM crypto_invoices WHERE invoice_id = ?", (invoice_id,)).fetchone()
+        if not recorded or recorded["paid_at"] is not None:
+            return False
+        if not crypto_pay.invoice_paid(invoice, recorded["amount"], recorded["payload"]):
+            return False
+        db.execute("UPDATE crypto_invoices SET paid_at = ? WHERE invoice_id = ?", (now(), invoice_id))
+        extend_access(db, recorded["user_id"])
+    return True
+
+
+@app.post("/jobs/crypto-invoice")
+def issue_crypto_invoice():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    data = request.get_json(silent=True)
+    user = data.get("user_id") if isinstance(data, dict) else None
+    if type(user) is not int or not 0 < user < 2 ** 52:
+        return jsonify(error="valid Telegram user_id required"), 400
+    payload = f"vip24_{uuid.uuid4().hex}"
+    try:
+        amount = crypto_pay.price_usd()
+        invoice = crypto_pay.create_invoice(payload, amount)
+        url = crypto_pay.invoice_url(invoice)
+        invoice_id = int(invoice["invoice_id"])
+    except (KeyError, RuntimeError, ValueError, ArithmeticError):
+        return jsonify(error="Crypto Pay invoice creation failed"), 502
+    with database() as db:
+        db.execute("INSERT INTO crypto_invoices VALUES (?, ?, ?, ?, ?, NULL)",
+                   (invoice_id, payload, user, amount, now()))
+    return jsonify(invoice_id=invoice_id, checkout_url=url, currency="USD", amount=amount)
+
+
+@app.post("/crypto/webhook")
+def crypto_webhook():
+    if request.content_length is not None and request.content_length > 65536:
+        abort(413)
+    body = request.get_data()
+    if len(body) > 65536:
+        abort(413)
+    if not crypto_pay.valid_signature(body, request.headers.get("crypto-pay-api-signature", "")):
+        abort(401)
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        abort(400)
+    invoice = update.get("payload")
+    credited = (update.get("update_type") == "invoice_paid"
+                and isinstance(invoice, dict) and credit_crypto_invoice(invoice))
+    return jsonify(ok=True, credited=credited)
+
+
+def sync_crypto_invoices():
+    if not os.environ.get("CRYPTO_PAY_API_TOKEN"):
+        return 0
+    with database() as db:
+        pending = [str(row["invoice_id"]) for row in db.execute(
+            "SELECT invoice_id FROM crypto_invoices WHERE paid_at IS NULL AND created_at > ? "
+            "ORDER BY created_at DESC LIMIT 100", (now() - DAY,)
+        )]
+    if not pending:
+        return 0
+    result = crypto_pay.request_crypto("getInvoices", invoice_ids=",".join(pending))
+    return sum(credit_crypto_invoice(invoice) for invoice in result.get("items", []))
+
+
+@app.post("/jobs/crypto-status")
+def crypto_status():
+    authorized("X-Job-Token", "JOB_TOKEN")
+    try:
+        crypto_pay.request_crypto("getMe")
+    except (KeyError, RuntimeError):
+        return jsonify(connected=False), 502
+    return jsonify(connected=True, currency="USD", amount=crypto_pay.price_usd())
 
 
 def source_matches():
@@ -1053,6 +1141,11 @@ def control():
         source_matches()
     except (requests.RequestException, RuntimeError, KeyError, ValueError):
         issues.append("Нет актуальных данных от Python-сервиса.")
+    try:
+        crypto_credited = sync_crypto_invoices()
+    except (RuntimeError, ValueError, KeyError):
+        crypto_credited = 0
+        issues.append("Crypto Pay временно недоступен для сверки счетов.")
     with database() as db:
         missing = db.execute(
             "SELECT count(*) FROM deliveries WHERE kind IN ('vip', 'free', 'report', 'director_match') "
@@ -1065,7 +1158,7 @@ def control():
         if owner := owner_chat():
             send_once("control", owner, str(now() // 3600),
                       "Контролёр\n" + "\n".join(issues))
-    return jsonify(issues=issues, model_audit=queue_model_audit())
+    return jsonify(issues=issues, model_audit=queue_model_audit(), crypto_credited=crypto_credited)
 
 
 def configured_windows():
