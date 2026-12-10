@@ -178,6 +178,19 @@ def owner_chat():
     return paired["chat_id"] if paired else None
 
 
+def pair_director_owner(user, command, token_env):
+    expected = os.environ.get("DIRECTOR_PAIR_CODE")
+    if not expected or not hmac.compare_digest(command.encode(), ("/start pair_" + expected).encode()):
+        return False
+    with database() as db:
+        if not os.environ.get("OWNER_CHAT_ID"):
+            db.execute("INSERT OR IGNORE INTO director_owner VALUES (1, ?)", (user,))
+    if owner_chat() == user:
+        telegram("sendMessage", token_env=token_env, chat_id=user,
+                 text="Чат для отчётов привязан. Откройте @Director_Boris_bot и нажмите Start.")
+    return True
+
+
 def checkout_price():
     return int(setting("VIP_STARS_PRICE"))
 
@@ -312,6 +325,8 @@ def handle_message(message):
                      text=TEXT[user_language(user)]["paid"].format(expires=text))
         return
     command = message.get("text", "").strip()
+    if command.startswith("/start pair_") and pair_director_owner(user, command, "BOT_TOKEN"):
+        return
     if command in {f"{prefix}{lang}" for prefix in ("/lang ", "/start lang_") for lang in LANGUAGES}:
         language = command[-2:]
         with database() as db:
@@ -395,14 +410,7 @@ def director_webhook():
     if chat.get("type") != "private":
         return jsonify(ok=True)
     command = message.get("text", "").strip()
-    expected = os.environ.get("DIRECTOR_PAIR_CODE")
-    if expected and hmac.compare_digest(command.encode(), ("/start pair_" + expected).encode()):
-        with database() as db:
-            if not os.environ.get("OWNER_CHAT_ID"):
-                db.execute("INSERT OR IGNORE INTO director_owner VALUES (1, ?)", (chat["id"],))
-        if owner_chat() == chat["id"]:
-            telegram("sendMessage", token_env="DIRECTOR_BOT_TOKEN", chat_id=chat["id"],
-                     text="Готово. Борис будет присылать отчёты в этот чат.")
+    pair_director_owner(chat["id"], command, "DIRECTOR_BOT_TOKEN")
     return jsonify(ok=True)
 
 
