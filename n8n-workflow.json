@@ -156,6 +156,162 @@
           "timeout": 90000
         }
       }
+    },
+    {
+      "id": "474ea7d8-0f11-47ce-98b9-8df423f28102",
+      "name": "Расписание — FootyStats и матанализ",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        880
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "970af476-2e36-4ea7-a8db-55a341d4939c",
+      "name": "FootyStats и матанализ",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        880
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/refresh",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "48bca8a7-ed62-4cac-89ab-49f89828dc3b",
+      "name": "Расписание — Истечение доступа",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "1-59/5 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7b553c8b-850d-4b9b-8fbc-8f7d4fa58db3",
+      "name": "Истечение доступа",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/expire",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "9711fe2f-f54a-4624-8558-db6af2f266b6",
+      "name": "Расписание — Расчёт результатов",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1320
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "4-59/5 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a6260470-5110-48b6-9bd5-28bfd71d10af",
+      "name": "Расчёт результатов",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1320
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/results",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "8b20d72e-efc9-4eee-86b6-07e14017bfa1",
+      "name": "Расписание — VIP-комбо",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1540
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "3-59/10 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "8dc675c1-c934-4955-9099-913f3ad29216",
+      "name": "VIP-комбо",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1540
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://footy-vip-production.up.railway.app/jobs/coupons",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 90000
+        }
+      }
     }
   ],
   "connections": {
@@ -202,11 +358,55 @@
           }
         ]
       ]
+    },
+    "Расписание — FootyStats и матанализ": {
+      "main": [
+        [
+          {
+            "node": "FootyStats и матанализ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Истечение доступа": {
+      "main": [
+        [
+          {
+            "node": "Истечение доступа",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — Расчёт результатов": {
+      "main": [
+        [
+          {
+            "node": "Расчёт результатов",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расписание — VIP-комбо": {
+      "main": [
+        [
+          {
+            "node": "VIP-комбо",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": false,
   "settings": {
     "executionOrder": "v1",
-    "timezone": "UTC"
+    "timezone": "Europe/Istanbul"
   }
 }
