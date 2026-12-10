@@ -1,3 +1,3 @@
-FROM docker.n8n.io/n8nio/n8n:3.4.2
+FROM n8nio/n8n:3.4.2
 COPY automation/bootstrap.cjs automation/start.sh n8n-workflow.json /opt/footy/
 ENTRYPOINT ["tini", "--", "/bin/sh", "/opt/footy/start.sh"]
