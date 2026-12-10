@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import threading
 import time
@@ -51,7 +52,7 @@ def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
         return default
     try:
         f = float(val)
-        return f if f >= 0 else default
+        return f if math.isfinite(f) and f >= 0 else default
     except (ValueError, TypeError):
         return default
 
@@ -62,7 +63,7 @@ def safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
     try:
         i = int(float(val))
         return i if i >= 0 else default
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -368,13 +369,8 @@ class FootyStatsFetcher:
         return self._team_domestic_map.get(team_id)
 
     def get_match_referee_name(self, match: Dict[str, Any]) -> Optional[str]:
-        ref_id = safe_int(match.get("refereeID"))
-        if not ref_id:
-            return None
         ref_name = match.get("referee_name") or match.get("referee")
-        if ref_name and str(ref_name).strip():
-            return str(ref_name).strip()
-        return f"ID {ref_id}"
+        return ref_name.strip() if isinstance(ref_name, str) and ref_name.strip() else None
 
     def get_referee_season_stats(
         self,
@@ -403,10 +399,6 @@ class FootyStatsFetcher:
                 continue
             ya = safe_float(m.get("team_a_yellow_cards"))
             yb = safe_float(m.get("team_b_yellow_cards"))
-            if ya is None:
-                ya = safe_float(m.get("team_a_cards_num"))
-            if yb is None:
-                yb = safe_float(m.get("team_b_cards_num"))
             if ya is not None and yb is not None:
                 yellows.append((d_ts, ya + yb))
 

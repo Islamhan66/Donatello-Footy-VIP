@@ -18,6 +18,7 @@ from flask import Flask, abort, jsonify, request
 
 import scouting
 import video
+from calibration import audit_corners
 from languages import LANGUAGES, TEXT
 from poster import match_poster
 
@@ -28,6 +29,7 @@ QUOTE_AGE = 2700
 TELEGRAM_DELETE_WINDOW = 48 * 3600
 VIDEO_LIMIT = 19 * 1024 * 1024
 video_lock = threading.Lock()
+calibration_lock = threading.Lock()
 
 
 def setting(name):
@@ -90,6 +92,15 @@ def init_database():
                 captured_at INTEGER NOT NULL, is_primary INTEGER NOT NULL,
                 state TEXT, final_score TEXT, settled_at INTEGER,
                 PRIMARY KEY(audience, match_id, market_key)
+            );
+            CREATE TABLE IF NOT EXISTS match_seasons (
+                match_id INTEGER PRIMARY KEY, season_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_windows (
+                season_id INTEGER PRIMARY KEY, corners_window INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_audits (
+                day TEXT PRIMARY KEY, season_id INTEGER NOT NULL, status TEXT NOT NULL, evidence TEXT
             );
         """)
 
@@ -445,6 +456,8 @@ def pick_summary(match, language="tr"):
 
 
 def record_predictions(db, audience, match):
+    if season := match.get("season_id"):
+        db.execute("INSERT OR IGNORE INTO match_seasons VALUES (?, ?)", (int(match["match_id"]), int(season)))
     if db.execute("SELECT 1 FROM predictions WHERE audience = ? AND match_id = ?",
                   (audience, int(match["match_id"]))).fetchone():
         return
@@ -1015,7 +1028,66 @@ def control():
         if owner := owner_chat():
             send_once("control", owner, str(now() // 3600),
                       "Контролёр\n" + "\n".join(issues))
-    return jsonify(issues=issues)
+    return jsonify(issues=issues, model_audit=queue_model_audit())
+
+
+def configured_windows():
+    with database() as db:
+        return {row["season_id"]: row["corners_window"] for row in db.execute("SELECT * FROM model_windows")}
+
+
+def validate_recent_corners(day, season):
+    try:
+        provider = scouting.matches_fetcher()
+        incumbent = configured_windows().get(season, 6)
+        evidence = audit_corners(provider.get_league_matches(season), season,
+                                 provider.get_league_meta(season), incumbent=incumbent)
+        proposed = evidence["recommended_window"]
+        apply = bool(proposed and os.environ.get("MODEL_AUTOTUNE_ENABLED") == "1")
+        with database() as db:
+            if apply:
+                db.execute("""INSERT INTO model_windows VALUES (?, ?)
+                    ON CONFLICT(season_id) DO UPDATE SET corners_window = excluded.corners_window""",
+                           (season, proposed))
+            db.execute("UPDATE model_audits SET status = ?, evidence = ? WHERE day = ?",
+                       ("applied" if apply else "checked", json.dumps(evidence), day))
+        if apply:
+            scouting.set_corners_windows(configured_windows())
+        if owner := owner_chat():
+            decision = (f"Окно автоматически изменено с {incumbent} на {proposed}." if apply else
+                        f"Кандидат: {proposed}." if proposed else "Данных за другое окно пока недостаточно.")
+            send_once("control", owner, f"corners_{day}",
+                      f"Аудит угловых · сезон {season}\nМатчей в проверке: {evidence['matches']}. {decision}")
+    except (RuntimeError, ValueError, KeyError, ArithmeticError):
+        with database() as db:
+            db.execute("UPDATE model_audits SET status = 'failed' WHERE day = ?", (day,))
+    finally:
+        calibration_lock.release()
+
+
+def queue_model_audit():
+    if not os.environ.get("FOOTYSTATS_API_KEY") or not calibration_lock.acquire(blocking=False):
+        return "idle"
+    day = local_time().date().isoformat()
+    with database() as db:
+        evidence = db.execute("""
+            SELECT match_seasons.season_id, count(*) AS total, sum(predictions.state = 'lost') AS losses
+            FROM predictions JOIN match_seasons USING(match_id)
+            WHERE audience = 'vip' AND is_primary = 1 AND market_key LIKE 'corners_%'
+                AND state IN ('won', 'lost') AND settled_at >= ?
+                AND EXISTS (SELECT 1 FROM deliveries WHERE kind = 'vip'
+                    AND item = CAST(predictions.match_id AS TEXT) AND status = 'sent')
+            GROUP BY match_seasons.season_id HAVING total >= 10 AND (losses * 1.0 / total) >= 0.60
+            ORDER BY losses DESC LIMIT 1
+        """, (now() - 7 * DAY,)).fetchone()
+        reserved = evidence and db.execute("INSERT OR IGNORE INTO model_audits VALUES (?, ?, 'running', NULL)",
+                                           (day, evidence["season_id"])).rowcount
+    if not reserved:
+        calibration_lock.release()
+        return "idle"
+    threading.Thread(target=validate_recent_corners,
+                     args=(day, evidence["season_id"]), daemon=True).start()
+    return "calibrating"
 
 
 @app.post("/jobs/setup-telegram")
@@ -1094,3 +1166,4 @@ def health():
 
 
 init_database()
+scouting.set_corners_windows(configured_windows())

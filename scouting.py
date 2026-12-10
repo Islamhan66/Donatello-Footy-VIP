@@ -17,11 +17,23 @@ _snapshot = None
 _attempted_at = 0
 _refreshing = False
 _error = None
+_corners_windows = ()
 
 
 @lru_cache(maxsize=1)
-def analyzer():
-    return MatchupAnalyzer(FootyStatsFetcher())
+def matches_fetcher():
+    return FootyStatsFetcher()
+
+
+@lru_cache(maxsize=1)
+def analyzer(corners_windows=()):
+    return MatchupAnalyzer(matches_fetcher(), corners_windows=dict(corners_windows))
+
+
+def set_corners_windows(windows):
+    global _corners_windows
+    with _lock:
+        _corners_windows = tuple(sorted(windows.items()))
 
 
 @lru_cache(maxsize=1)
@@ -42,6 +54,7 @@ def pick_data(pick):
 def match_data(match):
     return {
         "match_id": match.match_id,
+        "season_id": match.season_id,
         "kickoff_unix": match.kickoff_unix,
         "home_name": match.home_name,
         "away_name": match.away_name,
@@ -63,7 +76,9 @@ def match_data(match):
 
 
 def calculate_snapshot():
-    pipeline = analyzer()
+    with _lock:
+        windows = _corners_windows
+    pipeline = analyzer(windows)
     first_day = datetime.now(IST_TZ).date()
     provider_matches = []
     for day in (first_day, first_day + timedelta(days=1)):

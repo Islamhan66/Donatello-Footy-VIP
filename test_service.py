@@ -7,6 +7,7 @@ test_directory = tempfile.TemporaryDirectory()
 os.environ["DATABASE_PATH"] = os.path.join(test_directory.name, "vip.sqlite3")
 
 import app as service
+import calibration
 import scouting
 from combo_builder import build_target_coupons, select_top12_options
 from data_fetcher import FootyStatsFetcher
@@ -150,6 +151,23 @@ class ServiceTest(unittest.TestCase):
         coupon = build_target_coupons(select_top12_options(analyses), targets=(2.5,))[2.5]
         self.assertEqual(len(coupon.legs), 2)
         self.assertEqual({leg.primary.match_id for leg in coupon.legs}, {1, 2})
+
+    def test_corner_tuning_uses_only_past_matches_and_two_folds(self):
+        matches = [{"status": "complete", "date_unix": index + 1,
+                    "team_a_corners": 5, "team_b_corners": 6 if index % 2 else 4}
+                   for index in range(80)]
+
+        def estimate(match, history, season, meta, window):
+            self.assertTrue(all(previous["date_unix"] < match["date_unix"] for previous in history))
+            if window == 5:
+                return .8 if match["team_b_corners"] == 6 else .2
+            return .5
+
+        with patch.object(calibration, "probability", side_effect=estimate):
+            evidence = calibration.audit_corners(matches, 1, {})
+        self.assertGreaterEqual(evidence["matches"], 40)
+        self.assertEqual(evidence["recommended_window"], 5)
+        self.assertIsNone(calibration.audit_corners(matches[:12], 1, {})["recommended_window"])
 
 
 if __name__ == "__main__":

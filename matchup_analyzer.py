@@ -137,8 +137,9 @@ class MatchAnalysis:
 
 
 class MatchupAnalyzer:
-    def __init__(self, fetcher: FootyStatsFetcher):
+    def __init__(self, fetcher: FootyStatsFetcher, *, corners_windows: Optional[Dict[int, int]] = None):
         self.fetcher = fetcher
+        self.corners_windows = corners_windows or {}
         self._league_profiles: Dict[int, Tuple[float, LeagueProfile]] = {}
 
     def clear_cache(self) -> None:
@@ -151,7 +152,10 @@ class MatchupAnalyzer:
 
         meta = self.fetcher.get_league_meta(season_id, fallback_name)
         matches = self.fetcher.get_league_matches(season_id)
-        profile = build_league_profile(season_id, matches, meta)
+        if season_id in self.corners_windows:
+            profile = build_league_profile(season_id, matches, meta, corners_window=self.corners_windows[season_id])
+        else:
+            profile = build_league_profile(season_id, matches, meta)
         self._league_profiles[season_id] = (time.time(), profile)
         return profile
 

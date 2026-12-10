@@ -113,10 +113,6 @@ class LeagueProfile:
 def _extract_yellows(m: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
     ya = safe_float(m.get("team_a_yellow_cards"))
     yb = safe_float(m.get("team_b_yellow_cards"))
-    if ya is None:
-        ya = safe_float(m.get("team_a_cards_num"))
-    if yb is None:
-        yb = safe_float(m.get("team_b_cards_num"))
     return ya, yb
 
 
@@ -144,6 +140,8 @@ def build_league_profile(
     season_id: int,
     matches: List[Dict[str, Any]],
     meta: Dict[str, Any],
+    *,
+    corners_window: int = RECENT_CORNERS_WINDOW,
 ) -> LeagueProfile:
     """Строит чистый профиль лиги и всех её команд из завершённых матчей сезона."""
     now_ts = int(time.time())
@@ -337,9 +335,9 @@ def build_league_profile(
 
         # Угловые: строго по окну последних 6 матчей
         c_recs = [r for r in recs if r["c_for"] is not None and r["c_ag"] is not None]
-        c_recent = c_recs[-RECENT_CORNERS_WINDOW:]
-        hc_recent = [r for r in home_recs if r["c_for"] is not None and r["c_ag"] is not None][-RECENT_CORNERS_WINDOW:]
-        ac_recent = [r for r in away_recs if r["c_for"] is not None and r["c_ag"] is not None][-RECENT_CORNERS_WINDOW:]
+        c_recent = c_recs[-corners_window:]
+        hc_recent = [r for r in home_recs if r["c_for"] is not None and r["c_ag"] is not None][-corners_window:]
+        ac_recent = [r for r in away_recs if r["c_for"] is not None and r["c_ag"] is not None][-corners_window:]
 
         c_all_for_r = _shrunk_ratio([r["c_for"] for r in c_recent], avg_c_any, prior=2.5)
         c_all_ag_r = _shrunk_ratio([r["c_ag"] for r in c_recent], avg_c_any, prior=2.5)
