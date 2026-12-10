@@ -116,7 +116,7 @@ def request_refresh():
             _refreshing = True
             threading.Thread(target=_refresh, name="footy-refresh", daemon=True).start()
         return {"refreshing": _refreshing, "last_success": _snapshot[0] if _snapshot else None,
-                "last_error": _error}
+                "matches_analyzed": len(_snapshot[1]) if _snapshot else None, "last_error": _error}
 
 
 def snapshot():

@@ -1158,6 +1158,33 @@ def preflight():
     )
 
 
+@app.post("/jobs/preview")
+def verify_pipeline():
+    """Check a real source and audit one match without creating a publication."""
+    authorized("X-Job-Token", "JOB_TOKEN")
+    try:
+        matches = source_matches()
+    except RuntimeError:
+        return jsonify(status="waiting_for_footy_snapshot", **scouting.request_refresh()), 503
+    upcoming = [match for match in matches if int(match["kickoff_unix"]) > now()]
+    with_options = [match for match in upcoming if match.get("best_options")]
+    response = {
+        "status": "ok", "upcoming": len(upcoming), "with_model_picks": len(with_options),
+        "grounded_audit_checked": False,
+    }
+    if not with_options or request.args.get("audit") != "1":
+        return jsonify(response)
+    match = with_options[0]
+    context = grounded_context(match)
+    _, sources = context
+    response.update({
+        "match": f"{match['home_name']} — {match['away_name']}",
+        "grounded_audit_checked": True, "grounded_languages": sorted(context[0]),
+        "source_count": len(sources), "preview_characters": len(prepare_analysis(match, "tr", context)),
+    })
+    return jsonify(response)
+
+
 @app.get("/health")
 def health():
     with database() as db:
